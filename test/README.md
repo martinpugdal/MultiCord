@@ -42,6 +42,10 @@ Beviser to ting:
    ende: den læser det BungeeCord faktisk skrev i handshaket og sammenligner UUID'et
    med det A videresendte.
 
+3. **Spillerens adresse overlever hele kæden.** Proben forbinder til A fra
+   `127.0.0.2`, mens A forbinder til B fra `127.0.0.1`. B står med
+   `trusted_proxies: [127.0.0.1]`, og backend skal modtage `127.0.0.2`, ikke A's adresse.
+
 ### `run-test.sh` — negative tilfælde
 
 ```bash
@@ -58,6 +62,9 @@ Dækker både de tilfælde der *skal* slå auth fra, og dem der ikke må:
 | Ugyldig adresse/UUID, chaining ON | auth kører normalt |
 | Forge `FML`-token, chaining ON | auth kører normalt |
 | Gyldig data, chaining OFF | auth kører normalt |
+| Gyldig data fra en adresse uden for `trusted_proxies` | auth kører normalt |
+| Gyldig data, tom `trusted_proxies` | auth kører normalt |
+| Gyldig data, betroet via værtsnavn (`localhost`) | auth springes over |
 | Ingen tail | auth kører normalt |
 
 De fire nederste rækker er dem, der beviser **fail closed**. Uden dem er

@@ -5,10 +5,21 @@ A BungeeCord fork focused on **chained proxy support** and **application-layer D
 ## Features
 
 ### Chained Proxy Support
-MultiCord is designed to run behind another proxy (BungeeCord, Velocity, Waterfall, etc.).
-When `chained_proxy.support: true` in `multicord.yml`, the proxy correctly interprets the
-player identity forwarded by the upstream proxy, so authentication works correctly and
-the real client IP is available for logging and moderation.
+MultiCord can run behind another BungeeCord/MultiCord proxy that has `ip_forward: true`.
+List that proxy under `chained_proxy.trusted_proxies` in `multicord.yml` (IP, CIDR or
+hostname). A connection from a trusted proxy has its forwarded identity accepted: Mojang
+authentication is skipped, and the player's address becomes the forwarded one, so plugins,
+bans and this proxy's own `ip_forward` see the player instead of the proxy in front. An
+address the front proxy rewrites (for example to mask it) therefore reaches the backend.
+
+Every other connection authenticates normally, so players can still join the proxy
+directly. The list is empty by default, which means nothing is trusted.
+
+- Hostnames are resolved at startup and every minute, off the connection path. A failed
+  lookup keeps the last known addresses. A provider can move its front proxy by changing DNS.
+- Trusted proxies bypass `connection_throttle`, since every player behind them shares one
+  address. The anti-bot guard judges them by their forwarded address instead.
+- Only list proxies you trust: a trusted proxy can log in as any player.
 
 ### Anti-Bot Guard (`antibot` section)
 
@@ -30,9 +41,10 @@ survive upgrades. Missing options are logged at startup and fall back to code de
 
 ```yaml
 chained_proxy:
-  support: false                    # Are we behind another proxy?
+  support: true                     # Accept forwarded identity from trusted_proxies
+  trusted_proxies: []               # IPs, CIDR or hostnames of the proxies in front of us
   support_downstream: false         # Are we in front of another proxy?
-  handshake_max_length: 255         # Auto-raised to 2048 when support=true
+  handshake_max_length: 255         # Auto-raised to 2048 when support=true and trusted_proxies is set
 
 antibot:
   enabled: false                    # Master switch
