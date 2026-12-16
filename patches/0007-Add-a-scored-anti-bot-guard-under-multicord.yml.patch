@@ -1,0 +1,2588 @@
+From 0d05ea30582862ca7c4ae8b030ac3b34a448a17e Mon Sep 17 00:00:00 2001
+From: MultiCord <dev@multicord.local>
+Date: Sun, 11 Oct 2026 18:47:36 +0200
+Subject: [PATCH 7/7] Add a scored anti-bot guard under multicord.yml
+
+MultiCord is a BungeeCord fork that commonly runs behind another proxy, which
+makes it a poorly defended target: anyone who can reach it can reach the servers
+behind it. This adds an application layer guard that refuses and eventually
+blocks connections behaving like automation.
+
+The design is a decaying score rather than a set of on/off checks. Each provider
+measures one kind of suspicion and reports a normalised severity, which is
+weighted and folded into a per-address total that loses half its weight every
+half-life. A burst therefore clears itself once it stops, while an address that
+keeps tripping different signals accumulates and crosses the blocking threshold
+on its own. Operators tune two thresholds instead of a dozen independent
+toggles whose interactions are impossible to reason about.
+
+Providers cannot refuse, log or block anything. They only measure. Every policy
+decision happens in Guard, which is what makes it safe to add a measurement
+later without silently changing how the proxy reacts to an attack.
+
+Deliberate differences from the approaches described in public documentation for
+comparable forks:
+
+- Address state lives in a ConcurrentHashMap and is evicted once idle. Without
+  eviction this is a slow memory leak caused by exactly the traffic the guard
+  exists to absorb.
+- Whitelists accept CIDR blocks and globs and never trigger a name resolution,
+  so a whitelist test cannot become a blocking DNS call on the connection path.
+- ipset integration sits behind a MitigationService interface with an in-memory
+  fallback, and its shell commands run on a dedicated thread rather than on the
+  Netty event loop.
+- A connection is inspected once during the handshake and once after the
+  username arrives, so a per-connection token keeps one noisy attempt from
+  scoring itself twice.
+- There is no automatic Bedrock detection, and none is wanted. The obvious
+  approach, reading Floodgate's "floodgate-player" channel attribute, sets that
+  attribute on the channel Floodgate itself handles, and Floodgate runs as a
+  backend plugin. The proxy never sees that channel, so the check would never
+  fire. multicord.yml instead tells the operator to whitelist Geyser's ingress
+  address, which does work.
+
+The settings are the antibot section of multicord.yml rather than a file of
+their own, so everything MultiCord adds lives in one place.
+
+Which address gets judged is decided in InitialHandler and keyed off the
+existing chained_proxy.support, not off a setting of the guard's own. The guard
+has no opinion about chained proxies; it is handed an address. Behind a chained
+proxy every player arrives on the upstream proxy's address, so per-address
+budgets would otherwise judge the entire player base as one address and lock it
+out.
+
+Known gap: a connection that never sends a handshake packet is not counted. The
+PROXY protocol address only becomes known after the socket is accepted, so
+counting earlier would key profiles by the load balancer's address. BungeeCord's
+existing connection throttle covers that case for now.
+---
+ .../multicord/MultiCordConfig.java            |  29 ++
+ .../multicord/guard/AddressMatcher.java       | 237 +++++++++++++
+ .../multicord/guard/AddressProfile.java       | 313 ++++++++++++++++++
+ .../multicord/guard/AddressRegistry.java      | 108 ++++++
+ .../martinpugdal/multicord/guard/Guard.java   | 251 ++++++++++++++
+ .../multicord/guard/GuardConfig.java          | 240 ++++++++++++++
+ .../martinpugdal/multicord/guard/Verdict.java |  83 +++++
+ .../guard/mitigate/InMemoryMitigation.java    | 103 ++++++
+ .../guard/mitigate/IpSetMitigation.java       | 146 ++++++++
+ .../guard/mitigate/MitigationService.java     |  33 ++
+ .../guard/signal/AccountFanoutProvider.java   |  54 +++
+ .../multicord/guard/signal/Candidate.java     |  69 ++++
+ .../signal/HandshakeLatencyProvider.java      |  55 +++
+ .../guard/signal/NameReputationProvider.java  |  45 +++
+ .../multicord/guard/signal/RiskSignal.java    |  70 ++++
+ .../guard/signal/SignalProvider.java          |  37 +++
+ .../multicord/guard/signal/SignalType.java    |  59 ++++
+ .../guard/signal/VelocityProvider.java        |  54 +++
+ multicord/src/main/resources/multicord.yml    | 126 ++++++-
+ .../main/java/net/md_5/bungee/BungeeCord.java |  39 +++
+ .../bungee/connection/InitialHandler.java     |  95 +++++-
+ proxy/src/main/resources/messages.properties  |   1 +
+ 22 files changed, 2245 insertions(+), 2 deletions(-)
+ create mode 100644 multicord/src/main/java/dk/martinpugdal/multicord/guard/AddressMatcher.java
+ create mode 100644 multicord/src/main/java/dk/martinpugdal/multicord/guard/AddressProfile.java
+ create mode 100644 multicord/src/main/java/dk/martinpugdal/multicord/guard/AddressRegistry.java
+ create mode 100644 multicord/src/main/java/dk/martinpugdal/multicord/guard/Guard.java
+ create mode 100644 multicord/src/main/java/dk/martinpugdal/multicord/guard/GuardConfig.java
+ create mode 100644 multicord/src/main/java/dk/martinpugdal/multicord/guard/Verdict.java
+ create mode 100644 multicord/src/main/java/dk/martinpugdal/multicord/guard/mitigate/InMemoryMitigation.java
+ create mode 100644 multicord/src/main/java/dk/martinpugdal/multicord/guard/mitigate/IpSetMitigation.java
+ create mode 100644 multicord/src/main/java/dk/martinpugdal/multicord/guard/mitigate/MitigationService.java
+ create mode 100644 multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/AccountFanoutProvider.java
+ create mode 100644 multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/Candidate.java
+ create mode 100644 multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/HandshakeLatencyProvider.java
+ create mode 100644 multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/NameReputationProvider.java
+ create mode 100644 multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/RiskSignal.java
+ create mode 100644 multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/SignalProvider.java
+ create mode 100644 multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/SignalType.java
+ create mode 100644 multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/VelocityProvider.java
+
+diff --git a/multicord/src/main/java/dk/martinpugdal/multicord/MultiCordConfig.java b/multicord/src/main/java/dk/martinpugdal/multicord/MultiCordConfig.java
+index 4b726092..a3436e2a 100644
+--- a/multicord/src/main/java/dk/martinpugdal/multicord/MultiCordConfig.java
++++ b/multicord/src/main/java/dk/martinpugdal/multicord/MultiCordConfig.java
+@@ -1,9 +1,11 @@
+ package dk.martinpugdal.multicord;
+ 
++import dk.martinpugdal.multicord.guard.GuardConfig;
+ import java.io.File;
+ import java.io.IOException;
+ import java.io.InputStream;
+ import java.nio.file.Files;
++import java.util.ArrayList;
+ import java.util.LinkedHashMap;
+ import java.util.Map;
+ import java.util.logging.Level;
+@@ -33,6 +35,8 @@ public class MultiCordConfig
+     private final boolean chainedProxySupportDownstream;
+     private final int handshakeMaxLength;
+ 
++    private final GuardConfig antiBot;
++
+     private MultiCordConfig(Configuration config)
+     {
+         this.chainedProxySupport = config.getBoolean( "chained_proxy.support", false );
+@@ -44,6 +48,8 @@ public class MultiCordConfig
+         // handshake_max_length always wins.
+         this.handshakeMaxLength = config.getInt( "chained_proxy.handshake_max_length",
+                 chainedProxySupport ? 2048 : 255 );
++
++        this.antiBot = new GuardConfig( config );
+     }
+ 
+     /**
+@@ -143,6 +149,21 @@ public class MultiCordConfig
+         defaults.put( "chained_proxy.support", false );
+         defaults.put( "chained_proxy.support_downstream", false );
+         defaults.put( "chained_proxy.handshake_max_length", 255 );
++        defaults.put( "antibot.enabled", false );
++        defaults.put( "antibot.verdict.refuse_at", 25.0D );
++        defaults.put( "antibot.verdict.ban_at", 50.0D );
++        defaults.put( "antibot.verdict.half_life", 30000L );
++        defaults.put( "antibot.verdict.ban_duration", 600000L );
++        defaults.put( "antibot.verdict.idle_timeout", 600000L );
++        defaults.put( "antibot.budget.connections_per_second", 3 );
++        defaults.put( "antibot.budget.pings_per_second", 3 );
++        defaults.put( "antibot.budget.handshake_ms", 900 );
++        defaults.put( "antibot.budget.accounts_per_address", 3 );
++        defaults.put( "antibot.lists.address_whitelist", new ArrayList<String>() );
++        defaults.put( "antibot.lists.name_whitelist", new ArrayList<String>() );
++        defaults.put( "antibot.lists.name_blocklist", new ArrayList<String>() );
++        defaults.put( "antibot.firewall.ipset", false );
++        defaults.put( "antibot.firewall.set_name", "multicord" );
+         return defaults;
+     }
+ 
+@@ -169,4 +190,12 @@ public class MultiCordConfig
+     {
+         return handshakeMaxLength;
+     }
++
++    /**
++     * @return the antibot section of multicord.yml
++     */
++    public GuardConfig getAntiBot()
++    {
++        return antiBot;
++    }
+ }
+diff --git a/multicord/src/main/java/dk/martinpugdal/multicord/guard/AddressMatcher.java b/multicord/src/main/java/dk/martinpugdal/multicord/guard/AddressMatcher.java
+new file mode 100644
+index 00000000..f47bc431
+--- /dev/null
++++ b/multicord/src/main/java/dk/martinpugdal/multicord/guard/AddressMatcher.java
+@@ -0,0 +1,237 @@
++package dk.martinpugdal.multicord.guard;
++
++import java.net.InetAddress;
++import java.net.UnknownHostException;
++import java.util.ArrayList;
++import java.util.Collection;
++import java.util.List;
++import java.util.regex.Pattern;
++
++/**
++ * Matches address strings against a whitelist written as exact IPs, CIDR blocks or globs.
++ * <p>
++ * Entries are parsed once, at construction. Nothing here resolves a name, because this runs on the
++ * connection path: a lookup that escaped to DNS would turn a whitelist test into a blocking network
++ * call on every connection.
++ */
++public class AddressMatcher
++{
++
++    private final List<Rule> rules = new ArrayList<>();
++
++    public AddressMatcher(Collection<String> entries)
++    {
++        if ( entries == null )
++        {
++            return;
++        }
++
++        for ( String entry : entries )
++        {
++            if ( entry == null )
++            {
++                continue;
++            }
++
++            String text = entry.trim();
++            if ( text.isEmpty() )
++            {
++                continue;
++            }
++
++            int slash = text.indexOf( '/' );
++            if ( slash != -1 )
++            {
++                addBlock( text.substring( 0, slash ), text.substring( slash + 1 ) );
++            } else if ( text.indexOf( '*' ) != -1 )
++            {
++                this.rules.add( new GlobRule( glob( text ) ) );
++            } else
++            {
++                InetAddress literal = literal( text );
++                if ( literal != null )
++                {
++                    this.rules.add( new ExactRule( literal ) );
++                }
++            }
++        }
++    }
++
++    private void addBlock(String address, String bits)
++    {
++        InetAddress literal = literal( address );
++        if ( literal == null )
++        {
++            return;
++        }
++
++        try
++        {
++            this.rules.add( new BlockRule( literal, Integer.parseInt( bits.trim() ) ) );
++        } catch ( NumberFormatException ex )
++        {
++            // A malformed whitelist line must not stop the proxy from booting.
++        }
++    }
++
++    public boolean isEmpty()
++    {
++        return rules.isEmpty();
++    }
++
++    public boolean matches(String address)
++    {
++        InetAddress literal = literal( address );
++        if ( literal == null )
++        {
++            return false;
++        }
++
++        for ( Rule rule : this.rules )
++        {
++            if ( rule.matches( literal ) )
++            {
++                return true;
++            }
++        }
++
++        return false;
++    }
++
++    /**
++     * Parses an IP literal, refusing anything that could be a hostname.
++     *
++     * @param text the candidate address
++     * @return the parsed address, or null if the text is not a literal
++     */
++    public static InetAddress literal(String text)
++    {
++        if ( text == null || text.isEmpty() )
++        {
++            return null;
++        }
++
++        for ( int i = 0; i < text.length(); i++ )
++        {
++            char c = text.charAt( i );
++            boolean hex = ( c >= '0' && c <= '9' ) || ( c >= 'a' && c <= 'f' ) || ( c >= 'A' && c <= 'F' );
++            if ( !hex && c != '.' && c != ':' )
++            {
++                return null;
++            }
++        }
++
++        try
++        {
++            return InetAddress.getByName( text );
++        } catch ( UnknownHostException ex )
++        {
++            return null;
++        }
++    }
++
++    /**
++     * Compiles a pattern where {@code *} stands for any run of characters, including none.
++     * Everything else is literal, and case is ignored.
++     *
++     * @param pattern the text to compile
++     * @return the compiled pattern, meant to be matched against the whole input
++     */
++    static Pattern glob(String pattern)
++    {
++        StringBuilder regex = new StringBuilder( pattern.length() * 2 );
++        int start = 0;
++        for ( int i = 0; i < pattern.length(); i++ )
++        {
++            if ( pattern.charAt( i ) == '*' )
++            {
++                regex.append( Pattern.quote( pattern.substring( start, i ) ) ).append( ".*" );
++                start = i + 1;
++            }
++        }
++
++        return Pattern.compile( regex.append( Pattern.quote( pattern.substring( start ) ) ).toString(),
++                Pattern.CASE_INSENSITIVE );
++    }
++
++    private interface Rule
++    {
++
++        boolean matches(InetAddress address);
++    }
++
++    private static class ExactRule implements Rule
++    {
++
++        private final byte[] target;
++
++        ExactRule(InetAddress target)
++        {
++            this.target = target.getAddress();
++        }
++
++        @Override
++        public boolean matches(InetAddress address)
++        {
++            return java.util.Arrays.equals( this.target, address.getAddress() );
++        }
++    }
++
++    private static class BlockRule implements Rule
++    {
++
++        private final byte[] target;
++        private final int prefix;
++
++        BlockRule(InetAddress target, int prefix)
++        {
++            this.target = target.getAddress();
++            this.prefix = Math.max( 0, Math.min( prefix, this.target.length * 8 ) );
++        }
++
++        @Override
++        public boolean matches(InetAddress address)
++        {
++            byte[] candidate = address.getAddress();
++            if ( candidate.length != target.length )
++            {
++                return false;
++            }
++
++            int whole = prefix / 8;
++            for ( int i = 0; i < whole; i++ )
++            {
++                if ( candidate[i] != target[i] )
++                {
++                    return false;
++                }
++            }
++
++            int spare = prefix % 8;
++            if ( spare == 0 )
++            {
++                return true;
++            }
++
++            int mask = 0xFF << ( 8 - spare );
++            return ( candidate[whole] & mask ) == ( target[whole] & mask );
++        }
++    }
++
++    private static class GlobRule implements Rule
++    {
++
++        private final Pattern pattern;
++
++        GlobRule(Pattern pattern)
++        {
++            this.pattern = pattern;
++        }
++
++        @Override
++        public boolean matches(InetAddress address)
++        {
++            return this.pattern.matcher( address.getHostAddress() ).matches();
++        }
++    }
++}
+diff --git a/multicord/src/main/java/dk/martinpugdal/multicord/guard/AddressProfile.java b/multicord/src/main/java/dk/martinpugdal/multicord/guard/AddressProfile.java
+new file mode 100644
+index 00000000..21fbf950
+--- /dev/null
++++ b/multicord/src/main/java/dk/martinpugdal/multicord/guard/AddressProfile.java
+@@ -0,0 +1,313 @@
++package dk.martinpugdal.multicord.guard;
++
++import dk.martinpugdal.multicord.guard.signal.SignalType;
++import java.util.EnumMap;
++import java.util.Map;
++import java.util.Set;
++import java.util.concurrent.ConcurrentHashMap;
++
++/**
++ * Everything we know about one connecting address: its traffic counters, the usernames it has
++ * logged in with, and a decaying risk score per signal.
++ * <p>
++ * The score is the interesting part. Rather than a check either firing or not, each measurement is
++ * folded into a running total that loses half its weight every half-life. A burst of connections
++ * therefore bleeds away on its own once it stops, while an address that keeps tripping different
++ * signals keeps stacking weight and eventually crosses the ban threshold on its own.
++ * <p>
++ * Decay is applied lazily on read and on write rather than by a timer, so there is no per-profile
++ * scheduled work and no sweep has to keep the scores current.
++ */
++public class AddressProfile
++{
++
++    private static final long RATE_WINDOW_MS = 1000L;
++
++    private final String host;
++    private final Set<String> usernames = ConcurrentHashMap.newKeySet();
++    private final Map<SignalType, Entry> ledger = new EnumMap<>( SignalType.class );
++
++    private volatile long lastSeen = System.currentTimeMillis();
++
++    private long rateWindowStart = System.currentTimeMillis();
++    private int connectionsInWindow;
++    private int pingsInWindow;
++    private long connectionsTotal;
++    private long pingsTotal;
++
++    private long handshakeOpenedAt = -1L;
++    private int lastHandshakeLatency = -1;
++
++    /**
++     * Identifies the connection currently being judged. Incremented whenever a new connection or
++     * ping arrives, so a signal can tell two inspections of one connection apart from two separate
++     * connections that happen to look alike.
++     */
++    private long token;
++
++    private static class Entry
++    {
++
++        private double score;
++        private long stamp;
++        /**
++         * The connection this score was last added for, so a single connection cannot score the
++         * same signal twice when it is inspected at more than one stage.
++         */
++        private long token;
++
++        Entry(long stamp)
++        {
++            this.stamp = stamp;
++        }
++    }
++
++    public AddressProfile(String host)
++    {
++        this.host = host;
++    }
++
++    public String getHost()
++    {
++        return host;
++    }
++
++    public long getLastSeen()
++    {
++        return lastSeen;
++    }
++
++    public void touch(long now)
++    {
++        this.lastSeen = now;
++    }
++
++    //
++    // Traffic
++    //
++
++    /**
++     * @return connections started in the last second
++     */
++    public synchronized int getConnectionRate()
++    {
++        roll( System.currentTimeMillis() );
++        return connectionsInWindow;
++    }
++
++    public synchronized int getPingRate()
++    {
++        roll( System.currentTimeMillis() );
++        return pingsInWindow;
++    }
++
++    public synchronized long getTotalConnections()
++    {
++        return connectionsTotal;
++    }
++
++    public synchronized long getTotalPings()
++    {
++        return pingsTotal;
++    }
++
++    public synchronized void noteConnection(long now)
++    {
++        roll( now );
++        this.token++;
++        this.connectionsInWindow++;
++        this.connectionsTotal++;
++        this.lastSeen = now;
++    }
++
++    /**
++     * @return the token identifying the connection now being judged
++     */
++    public synchronized long getToken()
++    {
++        return token;
++    }
++
++    public synchronized void notePing(long now)
++    {
++        roll( now );
++        this.token++;
++        this.pingsInWindow++;
++        this.pingsTotal++;
++        this.lastSeen = now;
++    }
++
++    private void roll(long now)
++    {
++        if ( now - this.rateWindowStart >= RATE_WINDOW_MS )
++        {
++            this.rateWindowStart = now;
++            this.connectionsInWindow = 0;
++            this.pingsInWindow = 0;
++        }
++    }
++
++    //
++    // Handshake timing
++    //
++
++    /**
++     * Opens the handshake timing window, optionally from a moment in the past.
++     * <p>
++     * The past form matters for a chained proxy: the socket was accepted before we knew the
++     * address was really the player's, and losing that instant would report a suspiciously perfect
++     * handshake time for exactly the connections we most want to measure.
++     * @param at the moment the handshake began
++     */
++    public void openHandshakeWindow(long at)
++    {
++        this.handshakeOpenedAt = at;
++    }
++
++    /**
++     * Closes the handshake timing window.
++     *
++     * @param now the current time
++     * @return the observed round trip in milliseconds, or -1 if no window was open
++     */
++    public synchronized int closeHandshakeWindow(long now)
++    {
++        if ( this.handshakeOpenedAt == -1L )
++        {
++            return -1;
++        }
++
++        int elapsed = (int) Math.min( Integer.MAX_VALUE, now - this.handshakeOpenedAt );
++        this.handshakeOpenedAt = -1L;
++        this.lastHandshakeLatency = elapsed;
++        return elapsed;
++    }
++
++    /**
++     * Whether a handshake measurement is currently in progress.
++     *
++     * @return true if a window is open and the latency has not been read yet
++     */
++    public boolean hasOpenHandshakeWindow()
++    {
++        return this.handshakeOpenedAt != -1L;
++    }
++
++    public int getLastHandshakeLatency()
++    {
++        return lastHandshakeLatency;
++    }
++
++    //
++    // Identity
++    //
++
++    /**
++     * Remembers a username that got past the guard.
++     *
++     * @param username the username that completed a login from this address
++     * @return true if this address had not been seen using this username before
++     */
++    public boolean noteUsername(String username)
++    {
++        return usernames.add( username );
++    }
++
++    public int getUsernameCount()
++    {
++        return usernames.size();
++    }
++
++    //
++    // Risk ledger
++    //
++
++    /**
++     * Reads one signal's score, discounting it for the time since it was last written.
++     *
++     * @param type the signal to read
++     * @param now the current time
++     * @param halfLifeMillis time for a signal to lose half its weight
++     * @return the decayed score
++     */
++    public synchronized double score(SignalType type, long now, long halfLifeMillis)
++    {
++        Entry entry = this.ledger.get( type );
++        return ( entry == null ) ? 0.0D : decayed( entry, now, halfLifeMillis );
++    }
++
++    public synchronized double totalScore(long now, long halfLifeMillis)
++    {
++        double total = 0.0D;
++        for ( Entry entry : this.ledger.values() )
++        {
++            total += decayed( entry, now, halfLifeMillis );
++        }
++
++        return total;
++    }
++
++    /**
++     * Folds a measurement into the ledger: whatever was already there decays first, then the new
++     * weighted severity is added on top.
++     * <p>
++     * A connection is inspected more than once by design, once before the username is known and
++     * once after. The token is what keeps that from counting one noisy connection twice.
++     *
++     * @param type the signal being folded in
++     * @param weightedSeverity the provider's severity after its type's weight is applied
++     * @param now the current time
++     * @param halfLifeMillis time for a signal to lose half its weight
++     * @param token the connection being judged
++     * @return true if the score was actually added
++     */
++    public synchronized boolean fold(SignalType type, double weightedSeverity, long now, long halfLifeMillis, long token)
++    {
++        if ( weightedSeverity <= 0.0D )
++        {
++            return false;
++        }
++
++        Entry entry = this.ledger.get( type );
++        if ( entry != null && entry.token == token )
++        {
++            return false;
++        }
++
++        if ( entry == null )
++        {
++            entry = new Entry( now );
++            this.ledger.put( type, entry );
++        }
++
++        entry.score = decayed( entry, now, halfLifeMillis ) + weightedSeverity;
++        entry.stamp = now;
++        entry.token = token;
++        this.lastSeen = now;
++        return true;
++    }
++
++    /**
++     * Clears the ledger, used when an operator unbans an address.
++     */
++    public synchronized void clearLedger()
++    {
++        this.ledger.clear();
++    }
++
++    private static double decayed(Entry entry, long now, long halfLifeMillis)
++    {
++        long elapsed = now - entry.stamp;
++        if ( elapsed <= 0L )
++        {
++            return entry.score;
++        }
++
++        if ( halfLifeMillis <= 0L )
++        {
++            return 0.0D;
++        }
++
++        return entry.score * Math.pow( 0.5D, (double) elapsed / halfLifeMillis );
++    }
++}
+diff --git a/multicord/src/main/java/dk/martinpugdal/multicord/guard/AddressRegistry.java b/multicord/src/main/java/dk/martinpugdal/multicord/guard/AddressRegistry.java
+new file mode 100644
+index 00000000..d3d6b9df
+--- /dev/null
++++ b/multicord/src/main/java/dk/martinpugdal/multicord/guard/AddressRegistry.java
+@@ -0,0 +1,108 @@
++package dk.martinpugdal.multicord.guard;
++
++import java.net.InetAddress;
++import java.net.InetSocketAddress;
++import java.net.SocketAddress;
++import java.util.ArrayList;
++import java.util.Collection;
++import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
++
++/**
++ * Owns one {@link AddressProfile} per connecting address and forgets the ones that go quiet.
++ * <p>
++ * Eviction is not optional. Without it this map grows by one entry for every address an attacker
++ * has ever touched, and never shrinks, which is a slow memory leak caused by precisely the traffic
++ * the guard exists to absorb.
++ */
++public class AddressRegistry
++{
++
++    private final Map<String, AddressProfile> profiles = new ConcurrentHashMap<>();
++
++    /**
++     * Resolves the key an address is tracked by.
++     * <p>
++     * Uses the already-resolved IP rather than the hostname. The obvious shortcut of splitting the
++     * string on ':' to drop the port is wrong on every IPv6 address, and the hostname route drags a
++     * reverse lookup onto the connection path.
++     *
++     * @param address the socket address to derive a key from
++     * @return the key, or null for an address we cannot track
++     */
++    public static String key(SocketAddress address)
++    {
++        if ( !( address instanceof InetSocketAddress ) )
++        {
++            return null;
++        }
++
++        InetSocketAddress inet = (InetSocketAddress) address;
++        InetAddress resolved = inet.getAddress();
++        return ( resolved != null ) ? resolved.getHostAddress() : inet.getHostString();
++    }
++
++    /**
++     * Normalises an address given as text, such as one forwarded by an upstream proxy, into the
++     * same key format {@link #key} produces.
++     * <p>
++     * Going through the parsed literal rather than using the string as-is means a forwarded
++     * address written as {@code ::ffff:1.2.3.4} ends up under the same profile as one written as
++     * {@code 1.2.3.4}, instead of the pair getting separate budgets.
++     *
++     * @param address the forwarded address as text
++     * @return the key, or null if the text is not an address literal
++     */
++    public static String literalKey(String address)
++    {
++        InetAddress literal = AddressMatcher.literal( address );
++        return ( literal != null ) ? literal.getHostAddress() : null;
++    }
++
++    public AddressProfile get(SocketAddress address)
++    {
++        String key = key( address );
++        return ( key != null ) ? get( key ) : null;
++    }
++
++    public AddressProfile get(String host)
++    {
++        return profiles.computeIfAbsent( host, AddressProfile::new );
++    }
++
++    public AddressProfile getIfPresent(String host)
++    {
++        return ( host != null ) ? profiles.get( host ) : null;
++    }
++
++    public int size()
++    {
++        return profiles.size();
++    }
++
++    /**
++     * Forgets addresses that have been idle for longer than the given period.
++     * <p>
++     * Mitigated addresses are held until their mitigation lapses instead, so an address we are
++     * actively blocking does not drop out of the registry and quietly get treated as new.
++     *
++     * @param now one clock reading for the whole sweep
++     * @param idleMillis how long an unmitigated address may sit unused
++     * @param mitigationDeadline how long a mitigated address is retained
++     * @return the addresses that were forgotten
++     */
++    public Collection<AddressProfile> sweep(long now, long idleMillis, long mitigationDeadline)
++    {
++        Collection<AddressProfile> forgotten = new ArrayList<>();
++        for ( AddressProfile profile : profiles.values() )
++        {
++            long deadline = Math.max( profile.getLastSeen() + idleMillis, now + mitigationDeadline );
++            if ( now > deadline && profiles.remove( profile.getHost(), profile ) )
++            {
++                forgotten.add( profile );
++            }
++        }
++
++        return forgotten;
++    }
++}
+diff --git a/multicord/src/main/java/dk/martinpugdal/multicord/guard/Guard.java b/multicord/src/main/java/dk/martinpugdal/multicord/guard/Guard.java
+new file mode 100644
+index 00000000..5f021d6b
+--- /dev/null
++++ b/multicord/src/main/java/dk/martinpugdal/multicord/guard/Guard.java
+@@ -0,0 +1,251 @@
++package dk.martinpugdal.multicord.guard;
++
++import dk.martinpugdal.multicord.guard.mitigate.InMemoryMitigation;
++import dk.martinpugdal.multicord.guard.mitigate.IpSetMitigation;
++import dk.martinpugdal.multicord.guard.mitigate.MitigationService;
++import dk.martinpugdal.multicord.guard.signal.AccountFanoutProvider;
++import dk.martinpugdal.multicord.guard.signal.Candidate;
++import dk.martinpugdal.multicord.guard.signal.HandshakeLatencyProvider;
++import dk.martinpugdal.multicord.guard.signal.NameReputationProvider;
++import dk.martinpugdal.multicord.guard.signal.RiskSignal;
++import dk.martinpugdal.multicord.guard.signal.SignalProvider;
++import dk.martinpugdal.multicord.guard.signal.VelocityProvider;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.Collection;
++import java.util.List;
++import java.util.Timer;
++import java.util.TimerTask;
++import java.util.logging.Level;
++import java.util.logging.Logger;
++
++/**
++ * The single entry point the connection path uses.
++ * <p>
++ * Everything policy-shaped lives here: providers measure, this decides. A provider cannot refuse a
++ * connection, log it or block an address, so adding a measurement can never quietly change how the
++ * proxy reacts to an attack.
++ * <p>
++ * A pass works in three steps. Already-mitigated addresses are turned away before any measurement
++ * runs, because there is nothing left to learn about them. Every applicable provider then folds its
++ * observation into the address's decaying score. Finally the total is compared against the refuse
++ * and mitigate thresholds.
++ */
++public class Guard
++{
++
++    private final GuardConfig config;
++    private final Logger logger;
++    private final AddressRegistry registry = new AddressRegistry();
++    private final InMemoryMitigation blocks;
++    private final MitigationService mitigation;
++    private final List<SignalProvider> providers = new ArrayList<>();
++    private final Timer sweeper;
++
++    public Guard(GuardConfig config, Logger logger)
++    {
++        this.config = config;
++        this.logger = logger;
++
++        InMemoryMitigation fallback = new InMemoryMitigation();
++        IpSetMitigation ipset = config.isIpsetEnabled()
++                ? IpSetMitigation.create( logger, config.getIpsetSet() ) : null;
++
++        if ( ipset != null )
++        {
++            this.blocks = ipset;
++            this.mitigation = ipset;
++            logger.info( "AntiBot blocking via ipset set '" + config.getIpsetSet() + "'" );
++        } else
++        {
++            if ( config.isIpsetEnabled() )
++            {
++                logger.warning( "AntiBot ipset was requested but is unusable here (needs Linux, root and the ipset binary). Blocking in memory instead." );
++            }
++            this.blocks = fallback;
++            this.mitigation = fallback;
++        }
++
++        this.providers.addAll( Arrays.asList(
++                new VelocityProvider( config ),
++                new HandshakeLatencyProvider( config ),
++                new AccountFanoutProvider( config ),
++                new NameReputationProvider( config ) ) );
++
++        long period = Math.max( 1000L, config.getIdleTimeout() / 2 );
++        this.sweeper = new Timer( "MultiCord AntiBot Sweep", true );
++        this.sweeper.scheduleAtFixedRate( new TimerTask()
++        {
++            @Override
++            public void run()
++            {
++                sweep();
++            }
++        }, period, period );
++    }
++
++    /**
++     * Records an accepted connection and opens its handshake measurement window.
++     *
++     * @param host the address key
++     * @param acceptedAt when the socket was accepted, or 0 for now
++     * @return the profile, or null if the address cannot be tracked
++     */
++    public AddressProfile noteConnection(String host, long acceptedAt)
++    {
++        if ( !config.isEnabled() || host == null )
++        {
++            return null;
++        }
++
++        long now = System.currentTimeMillis();
++        AddressProfile profile = this.registry.get( host );
++        profile.noteConnection( now );
++        profile.openHandshakeWindow( ( acceptedAt > 0L ) ? acceptedAt : now );
++        return profile;
++    }
++
++    /**
++     * Records a server list ping.
++     *
++     * @param host the address key
++     */
++    public void notePing(String host)
++    {
++        if ( !config.isEnabled() || host == null )
++        {
++            return;
++        }
++
++        this.registry.get( host ).notePing( System.currentTimeMillis() );
++    }
++
++    /**
++     * Judges a connection.
++     *
++     * @param host the address key
++     * @param username the username, or null before the login packet has been seen
++     * @return the verdict, never null
++     */
++    public Verdict inspect(String host, String username)
++    {
++        if ( !config.isEnabled() )
++        {
++            return Verdict.allow();
++        }
++
++        AddressProfile profile = this.registry.getIfPresent( host );
++        if ( profile == null )
++        {
++            // Never accepted by noteConnection, so nothing is known and nothing should be guessed.
++            return Verdict.allow();
++        }
++
++        if ( this.mitigation.isMitigated( host ) )
++        {
++            return Verdict.refuse( "mitigated", Double.MAX_VALUE );
++        }
++
++        if ( config.isExempt( host, username ) )
++        {
++            return Verdict.allow();
++        }
++
++        long now = System.currentTimeMillis();
++        long halfLife = config.getHalfLife();
++        Candidate candidate = new Candidate( profile, host, username, now );
++
++        List<String> triggers = new ArrayList<>();
++        for ( SignalProvider provider : this.providers )
++        {
++            if ( !provider.appliesTo( candidate ) )
++            {
++                continue;
++            }
++
++            RiskSignal signal = provider.observe( candidate );
++            if ( signal.getSeverity() <= 0.0D )
++            {
++                continue;
++            }
++
++            if ( profile.fold( signal.getType(), signal.getWeightedSeverity(), now, halfLife, candidate.getToken() ) )
++            {
++                triggers.add( signal.getType().getKey() );
++            }
++        }
++
++        double score = profile.totalScore( now, halfLife );
++        if ( score < config.getRefuseAt() )
++        {
++            profile.touch( now );
++            return Verdict.allow();
++        }
++
++        String reason = triggers.isEmpty() ? "decayed score" : String.join( ", ", triggers );
++        boolean block = score >= config.getBanAt();
++
++        if ( block )
++        {
++            this.mitigation.mitigate( host, reason, config.getBanDuration() );
++            profile.clearLedger();
++        }
++
++        logger.log( Level.INFO, "AntiBot {0} [{1}] score {2} against {3}/{4}",
++                new Object[]{host, reason, Math.round( score ), config.getRefuseAt(), config.getBanAt()} );
++
++        return block ? Verdict.mitigate( reason, score ) : Verdict.refuse( reason, score );
++    }
++
++    /**
++     * Forgets quiet addresses and lifts lapsed blocks.
++     */
++    public void sweep()
++    {
++        try
++        {
++            long now = System.currentTimeMillis();
++            long retainMitigated = config.getBanDuration();
++            Collection<AddressProfile> forgotten = this.registry.sweep( now, config.getIdleTimeout(), retainMitigated );
++
++            for ( AddressProfile profile : forgotten )
++            {
++                if ( this.mitigation.deadline( profile.getHost() ) == 0L )
++                {
++                    this.mitigation.release( profile.getHost() );
++                }
++            }
++
++            for ( String lapsed : this.blocks.expire() )
++            {
++                this.mitigation.release( lapsed );
++            }
++        } catch ( Exception ex )
++        {
++            // Letting this escape would kill the timer thread and silently disable eviction for
++            // the rest of the process's life.
++            logger.log( Level.WARNING, "AntiBot sweep failed", ex );
++        }
++    }
++
++    public AddressRegistry getRegistry()
++    {
++        return registry;
++    }
++
++    public MitigationService getMitigation()
++    {
++        return mitigation;
++    }
++
++    public GuardConfig getConfig()
++    {
++        return config;
++    }
++
++    public void shutdown()
++    {
++        this.sweeper.cancel();
++        this.mitigation.shutdown();
++    }
++}
+diff --git a/multicord/src/main/java/dk/martinpugdal/multicord/guard/GuardConfig.java b/multicord/src/main/java/dk/martinpugdal/multicord/guard/GuardConfig.java
+new file mode 100644
+index 00000000..67073f0b
+--- /dev/null
++++ b/multicord/src/main/java/dk/martinpugdal/multicord/guard/GuardConfig.java
+@@ -0,0 +1,240 @@
++package dk.martinpugdal.multicord.guard;
++
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.Collection;
++import java.util.Collections;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Locale;
++import java.util.Set;
++import java.util.regex.Pattern;
++import net.md_5.bungee.config.Configuration;
++
++/**
++ * The {@code antibot} section of multicord.yml.
++ * <p>
++ * Reads and decides nothing on its own. It is a typed view over one section of the file that
++ * {@link dk.martinpugdal.multicord.MultiCordConfig} owns, so the guard's settings sit alongside
++ * the rest of MultiCord's in one file an operator can actually keep track of.
++ */
++public class GuardConfig
++{
++
++    private final boolean enabled;
++
++    private final double refuseAt;
++    private final double banAt;
++    private final long halfLife;
++    private final long banDuration;
++    private final long idleTimeout;
++
++    private final int connectionBudget;
++    private final int pingBudget;
++    private final int handshakeBudget;
++    private final int accountBudget;
++
++    private final AddressMatcher addressWhitelist;
++    private final Set<String> nameWhitelist;
++    private final Set<String> nameBlocklist;
++    private final List<Pattern> nameBlockGlobs;
++
++    private final boolean ipsetEnabled;
++    private final String ipsetSet;
++
++    /**
++     * Reads the antibot section out of a parsed multicord.yml.
++     *
++     * @param root the whole file, not just this section
++     */
++    public GuardConfig(Configuration root)
++    {
++        this.enabled = root.getBoolean( "antibot.enabled", false );
++
++        this.refuseAt = root.getDouble( "antibot.verdict.refuse_at", 25.0D );
++        this.banAt = root.getDouble( "antibot.verdict.ban_at", 50.0D );
++        this.halfLife = root.getLong( "antibot.verdict.half_life", 30000L );
++        this.banDuration = root.getLong( "antibot.verdict.ban_duration", 600000L );
++        this.idleTimeout = root.getLong( "antibot.verdict.idle_timeout", 600000L );
++
++        this.connectionBudget = root.getInt( "antibot.budget.connections_per_second", 3 );
++        this.pingBudget = root.getInt( "antibot.budget.pings_per_second", 3 );
++        this.handshakeBudget = root.getInt( "antibot.budget.handshake_ms", 900 );
++        this.accountBudget = root.getInt( "antibot.budget.accounts_per_address", 3 );
++
++        this.addressWhitelist = new AddressMatcher( root.getStringList( "antibot.lists.address_whitelist" ) );
++        this.nameWhitelist = lowercased( root.getStringList( "antibot.lists.name_whitelist" ) );
++        this.nameBlocklist = lowercased( root.getStringList( "antibot.lists.name_blocklist" ) );
++        this.nameBlockGlobs = globs( this.nameBlocklist );
++
++        this.ipsetEnabled = root.getBoolean( "antibot.firewall.ipset", false );
++        this.ipsetSet = root.getString( "antibot.firewall.set_name", "multicord" );
++    }
++
++    private static Set<String> lowercased(List<String> input)
++    {
++        Set<String> set = new HashSet<>();
++        if ( input != null )
++        {
++            for ( String entry : input )
++            {
++                if ( entry != null && !entry.trim().isEmpty() )
++                {
++                    set.add( entry.trim().toLowerCase( Locale.ROOT ) );
++                }
++            }
++        }
++
++        return Collections.unmodifiableSet( set );
++    }
++
++    private static List<Pattern> globs(Set<String> entries)
++    {
++        List<Pattern> patterns = new ArrayList<>();
++        for ( String entry : entries )
++        {
++            if ( entry.indexOf( '*' ) != -1 )
++            {
++                patterns.add( AddressMatcher.glob( entry ) );
++            }
++        }
++
++        return Collections.unmodifiableList( patterns );
++    }
++
++    public boolean isEnabled()
++    {
++        return enabled;
++    }
++
++    /**
++     * @return accumulated score at which a connection is refused
++     */
++    public double getRefuseAt()
++    {
++        return refuseAt;
++    }
++
++    /**
++     * @return accumulated score at which the address is blocked, not just this one connection
++     */
++    public double getBanAt()
++    {
++        return banAt;
++    }
++
++    /**
++     * @return milliseconds for a signal to lose half its weight
++     */
++    public long getHalfLife()
++    {
++        return halfLife;
++    }
++
++    public long getBanDuration()
++    {
++        return banDuration;
++    }
++
++    public long getIdleTimeout()
++    {
++        return idleTimeout;
++    }
++
++    public int getConnectionBudget()
++    {
++        return connectionBudget;
++    }
++
++    public int getPingBudget()
++    {
++        return pingBudget;
++    }
++
++    public int getHandshakeBudget()
++    {
++        return handshakeBudget;
++    }
++
++    public int getAccountBudget()
++    {
++        return accountBudget;
++    }
++
++    public AddressMatcher getAddressWhitelist()
++    {
++        return addressWhitelist;
++    }
++
++    public boolean isIpsetEnabled()
++    {
++        return ipsetEnabled;
++    }
++
++    public String getIpsetSet()
++    {
++        return ipsetSet;
++    }
++
++    /**
++     * A connection is exempt when its address is whitelisted, or once we know the username and
++     * that name is whitelisted.
++     *
++     * @param address the address that is connecting
++     * @param username the username, or null before the login packet has been seen
++     * @return true if this connection bypasses every signal
++     */
++    public boolean isExempt(String address, String username)
++    {
++        if ( address != null && addressWhitelist.matches( address ) )
++        {
++            return true;
++        }
++
++        return username != null && nameWhitelist.contains( username.toLowerCase( Locale.ROOT ) );
++    }
++
++    /**
++     * Whether a name is on the blocklist, either written out in full or through a {@code *} glob.
++     * <p>
++     * Only the blocklist takes globs. The client picks its own name, so a glob on the whitelist
++     * would hand every bot a way past the guard.
++     *
++     * @param username the username, or null before the login packet has been seen
++     * @return true if the name is blocked
++     */
++    public boolean isNameBlocked(String username)
++    {
++        if ( username == null )
++        {
++            return false;
++        }
++
++        if ( nameBlocklist.contains( username.toLowerCase( Locale.ROOT ) ) )
++        {
++            return true;
++        }
++
++        for ( Pattern glob : nameBlockGlobs )
++        {
++            if ( glob.matcher( username ).matches() )
++            {
++                return true;
++            }
++        }
++
++        return false;
++    }
++
++    /**
++     * @return a short summary for the startup log
++     */
++    public Collection<String> describe()
++    {
++        return Arrays.asList(
++                "enabled=" + enabled,
++                "refuse_at=" + refuseAt,
++                "ban_at=" + banAt,
++                "ipset=" + ipsetEnabled );
++    }
++}
+diff --git a/multicord/src/main/java/dk/martinpugdal/multicord/guard/Verdict.java b/multicord/src/main/java/dk/martinpugdal/multicord/guard/Verdict.java
+new file mode 100644
+index 00000000..540a6c0d
+--- /dev/null
++++ b/multicord/src/main/java/dk/martinpugdal/multicord/guard/Verdict.java
+@@ -0,0 +1,83 @@
++package dk.martinpugdal.multicord.guard;
++
++/**
++ * What the guard decided about one connection, and why.
++ * <p>
++ * Carries the score so the reason can be logged with the number that produced it, which is what
++ * makes the thresholds tunable: an operator who gets the wrong verdict can see how far over the
++ * line the address actually was.
++ */
++public final class Verdict
++{
++
++    public enum Outcome
++    {
++
++        ALLOW,
++        /**
++         * Drop this connection, leave the address alone.
++         */
++        REFUSE,
++        /**
++         * Drop this connection and block the address for the configured duration.
++         */
++        MITIGATE
++    }
++
++    private static final Verdict ALLOW = new Verdict( Outcome.ALLOW, null, 0.0D );
++
++    private final Outcome outcome;
++    private final String reason;
++    private final double score;
++
++    private Verdict(Outcome outcome, String reason, double score)
++    {
++        this.outcome = outcome;
++        this.reason = reason;
++        this.score = score;
++    }
++
++    public static Verdict allow()
++    {
++        return ALLOW;
++    }
++
++    public static Verdict refuse(String reason, double score)
++    {
++        return new Verdict( Outcome.REFUSE, reason, score );
++    }
++
++    public static Verdict mitigate(String reason, double score)
++    {
++        return new Verdict( Outcome.MITIGATE, reason, score );
++    }
++
++    public Outcome getOutcome()
++    {
++        return outcome;
++    }
++
++    public boolean isAllowed()
++    {
++        return outcome == Outcome.ALLOW;
++    }
++
++    /**
++     * @return what tripped it, or null when the connection was allowed
++     */
++    public String getReason()
++    {
++        return reason;
++    }
++
++    public double getScore()
++    {
++        return score;
++    }
++
++    @Override
++    public String toString()
++    {
++        return ( reason != null ) ? ( outcome + " (" + reason + ", score " + score + ")" ) : outcome.name();
++    }
++}
+diff --git a/multicord/src/main/java/dk/martinpugdal/multicord/guard/mitigate/InMemoryMitigation.java b/multicord/src/main/java/dk/martinpugdal/multicord/guard/mitigate/InMemoryMitigation.java
+new file mode 100644
+index 00000000..c22ee6ab
+--- /dev/null
++++ b/multicord/src/main/java/dk/martinpugdal/multicord/guard/mitigate/InMemoryMitigation.java
+@@ -0,0 +1,103 @@
++package dk.martinpugdal.multicord.guard.mitigate;
++
++import java.util.ArrayList;
++import java.util.Iterator;
++import java.util.List;
++import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
++
++/**
++ * Blocks addresses in the proxy itself.
++ * <p>
++ * This is the default and the only backend that works on every host. It stops a connection before
++ * the connection costs us a Netty pipeline, a handshake decode and a profile entry, but the kernel
++ * has already accepted the socket by then. A flood large enough to fill the accept backlog will
++ * still land. {@link IpSetMitigation} is what closes that gap.
++ */
++public class InMemoryMitigation implements MitigationService
++{
++
++    private final Map<String, Entry> blocks = new ConcurrentHashMap<>();
++
++    private static class Entry
++    {
++
++        private final String reason;
++        private final long deadline;
++
++        Entry(String reason, long deadline)
++        {
++            this.reason = reason;
++            this.deadline = deadline;
++        }
++    }
++
++    @Override
++    public void mitigate(String address, String reason, long durationMillis)
++    {
++        this.blocks.put( address, new Entry( reason, System.currentTimeMillis() + durationMillis ) );
++    }
++
++    @Override
++    public boolean isMitigated(String address)
++    {
++        return deadline( address ) > System.currentTimeMillis();
++    }
++
++    @Override
++    public void release(String address)
++    {
++        this.blocks.remove( address );
++    }
++
++    @Override
++    public long deadline(String address)
++    {
++        Entry entry = this.blocks.get( address );
++        if ( entry == null || entry.deadline <= System.currentTimeMillis() )
++        {
++            return 0L;
++        }
++
++        return entry.deadline;
++    }
++
++    /**
++     * @param address the blocked address
++     * @return the reason an address is blocked, or null if it is not
++     */
++    public String reason(String address)
++    {
++        Entry entry = this.blocks.get( address );
++        return ( entry != null ) ? entry.reason : null;
++    }
++
++    @Override
++    public void shutdown()
++    {
++        this.blocks.clear();
++    }
++
++    /**
++     * Drops lapsed blocks so the map cannot grow without bound.
++     *
++     * @return the addresses that lapsed since the last call, so the caller can tell a backend that
++     * pushes state outwards that it needs to undo them
++     */
++    public List<String> expire()
++    {
++        long now = System.currentTimeMillis();
++        List<String> lapsed = new ArrayList<>();
++        for ( Iterator<Map.Entry<String, Entry>> it = this.blocks.entrySet().iterator(); it.hasNext(); )
++        {
++            Map.Entry<String, Entry> entry = it.next();
++            if ( now > entry.getValue().deadline )
++            {
++                it.remove();
++                lapsed.add( entry.getKey() );
++            }
++        }
++
++        return lapsed;
++    }
++}
+diff --git a/multicord/src/main/java/dk/martinpugdal/multicord/guard/mitigate/IpSetMitigation.java b/multicord/src/main/java/dk/martinpugdal/multicord/guard/mitigate/IpSetMitigation.java
+new file mode 100644
+index 00000000..22bcbd0a
+--- /dev/null
++++ b/multicord/src/main/java/dk/martinpugdal/multicord/guard/mitigate/IpSetMitigation.java
+@@ -0,0 +1,146 @@
++package dk.martinpugdal.multicord.guard.mitigate;
++
++import java.io.IOException;
++import java.util.Locale;
++import java.util.concurrent.ArrayBlockingQueue;
++import java.util.concurrent.ThreadPoolExecutor;
++import java.util.concurrent.TimeUnit;
++import java.util.logging.Level;
++import java.util.logging.Logger;
++
++/**
++ * Pushes blocks into a Linux {@code ipset} so the kernel drops the packets, not just the proxy.
++ * <p>
++ * This is the backend that matters during a real flood. {@link InMemoryMitigation} rejects a
++ * connection after the kernel has already accepted the socket, so a flood large enough to fill the
++ * accept backlog still costs us the handshake decode.
++ * <p>
++ * Needs root and the {@code ipset} binary, and the operator has to point their own firewall rule at
++ * the set. When either prerequisite is missing {@link #create} returns null so the caller falls
++ * back rather than the operator believing they are protected when they are not.
++ * <p>
++ * Commands run on a dedicated thread. {@link ProcessBuilder#waitFor()} blocks, and this is driven
++ * from the Netty event loop.
++ */
++public class IpSetMitigation extends InMemoryMitigation
++{
++
++    private final Logger logger;
++    private final String setName;
++    private final ThreadPoolExecutor commands;
++    private volatile boolean usable;
++
++    private IpSetMitigation(Logger logger, String setName)
++    {
++        this.logger = logger;
++        this.setName = setName;
++        this.commands = new ThreadPoolExecutor( 1, 1, 0L, TimeUnit.MILLISECONDS,
++                new ArrayBlockingQueue<>( 1024 ),
++                r ->
++                {
++                    Thread thread = new Thread( r, "MultiCord-IpSet" );
++                    thread.setDaemon( true );
++                    return thread;
++                },
++                // If the queue backs up the honest degradation is in-memory-only blocking, which is
++                // still better than wedging the event loop on a shell call or queueing unbounded
++                // work against a flood.
++                new ThreadPoolExecutor.DiscardPolicy() );
++    }
++
++    /**
++     * Probes for a usable ipset.
++     *
++     * @param logger where to report problems
++     * @param setName the ipset to manage
++     * @return a ready backend, or null when ipset cannot be used here
++     */
++    public static IpSetMitigation create(Logger logger, String setName)
++    {
++        IpSetMitigation mitigation = new IpSetMitigation( logger, setName );
++        if ( !mitigation.probe() )
++        {
++            return null;
++        }
++
++        mitigation.usable = true;
++        return mitigation;
++    }
++
++    private boolean probe()
++    {
++        if ( !System.getProperty( "os.name", "" ).toLowerCase( Locale.ROOT ).contains( "linux" ) )
++        {
++            return false;
++        }
++
++        try
++        {
++            // -exist so a restart reuses the set the operator already has rules pointing at.
++            return run( "create", this.setName, "hash:ip", "timeout", "600", "-exist" ) == 0;
++        } catch ( IOException ex )
++        {
++            return false;
++        } catch ( InterruptedException ex )
++        {
++            Thread.currentThread().interrupt();
++            return false;
++        }
++    }
++
++    @Override
++    public void mitigate(String address, String reason, long durationMillis)
++    {
++        super.mitigate( address, reason, durationMillis );
++        if ( this.usable )
++        {
++            dispatch( "add", address, Math.max( 1L, durationMillis / 1000L ) );
++        }
++    }
++
++    @Override
++    public void release(String address)
++    {
++        super.release( address );
++        if ( this.usable )
++        {
++            dispatch( "del", address, 0L );
++        }
++    }
++
++    @Override
++    public void shutdown()
++    {
++        this.usable = false;
++        this.commands.shutdownNow();
++        super.shutdown();
++    }
++
++    private void dispatch(String action, String address, long seconds)
++    {
++        this.commands.execute( () ->
++        {
++            try
++            {
++                run( action, this.setName, address, "timeout", String.valueOf( seconds ) );
++            } catch ( IOException ex )
++            {
++                this.logger.log( Level.WARNING, "Could not ipset " + action + " " + address, ex );
++            } catch ( InterruptedException ex )
++            {
++                Thread.currentThread().interrupt();
++            }
++        } );
++    }
++
++    private int run(String... arguments) throws IOException, InterruptedException
++    {
++        String[] command = new String[arguments.length + 1];
++        command[0] = "ipset";
++        System.arraycopy( arguments, 0, command, 1, arguments.length );
++
++        Process process = new ProcessBuilder( command ).redirectErrorStream( true ).start();
++        process.getInputStream().close();
++        return process.waitFor();
++    }
++}
+diff --git a/multicord/src/main/java/dk/martinpugdal/multicord/guard/mitigate/MitigationService.java b/multicord/src/main/java/dk/martinpugdal/multicord/guard/mitigate/MitigationService.java
+new file mode 100644
+index 00000000..40bcee4f
+--- /dev/null
++++ b/multicord/src/main/java/dk/martinpugdal/multicord/guard/mitigate/MitigationService.java
+@@ -0,0 +1,33 @@
++package dk.martinpugdal.multicord.guard.mitigate;
++
++/**
++ * Keeps an offending address out for a while.
++ * <p>
++ * Kept separate from scoring so that escalating from "refuse this connection" to "refuse this
++ * address for ten minutes" stays a single decision in one place, and so the mechanism underneath
++ * can be swapped without any provider knowing.
++ */
++public interface MitigationService
++{
++
++    /**
++     * Blocks an address.
++     *
++     * @param address the offending address
++     * @param reason what tripped it, for the log only
++     * @param durationMillis how long the block should hold
++     */
++    void mitigate(String address, String reason, long durationMillis);
++
++    boolean isMitigated(String address);
++
++    void release(String address);
++
++    /**
++     * @param address the address whose block expiry is being read
++     * @return when the current mitigation lapses, or 0 if the address is not mitigated
++     */
++    long deadline(String address);
++
++    void shutdown();
++}
+diff --git a/multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/AccountFanoutProvider.java b/multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/AccountFanoutProvider.java
+new file mode 100644
+index 00000000..036bdecc
+--- /dev/null
++++ b/multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/AccountFanoutProvider.java
+@@ -0,0 +1,54 @@
++package dk.martinpugdal.multicord.guard.signal;
++
++import dk.martinpugdal.multicord.guard.GuardConfig;
++
++/**
++ * Measures how many distinct usernames have logged in from one address.
++ * <p>
++ * A person legitimately owns a few accounts. An account farm cycling names from one host is not,
++ * and this is usually what catches it.
++ * <p>
++ * The username is only remembered once the address is under budget, so a rejected attempt cannot
++ * burn through the operator's allowance and lock out everyone sharing that address. Each attempt
++ * past the budget scores higher than the last, which is what turns a single account over the line
++ * into a slow build rather than an instant ban.
++ */
++public class AccountFanoutProvider implements SignalProvider
++{
++
++    private final GuardConfig config;
++
++    public AccountFanoutProvider(GuardConfig config)
++    {
++        this.config = config;
++    }
++
++    @Override
++    public SignalType type()
++    {
++        return SignalType.ACCOUNT_FANOUT;
++    }
++
++    @Override
++    public boolean appliesTo(Candidate candidate)
++    {
++        return config.getAccountBudget() > 0 && candidate.hasUsername();
++    }
++
++    @Override
++    public RiskSignal observe(Candidate candidate)
++    {
++        int budget = config.getAccountBudget();
++        int seen = candidate.getProfile().getUsernameCount();
++
++        if ( seen < budget )
++        {
++            candidate.getProfile().noteUsername( candidate.getUsername() );
++            return RiskSignal.none( type() );
++        }
++
++        int over = seen - budget + 1;
++        double severity = Math.min( 1.0D, (double) over / budget );
++        return RiskSignal.of( type(), seen + " accounts, budget " + budget, severity );
++    }
++}
+diff --git a/multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/Candidate.java b/multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/Candidate.java
+new file mode 100644
+index 00000000..41811224
+--- /dev/null
++++ b/multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/Candidate.java
+@@ -0,0 +1,69 @@
++package dk.martinpugdal.multicord.guard.signal;
++
++import dk.martinpugdal.multicord.guard.AddressProfile;
++
++/**
++ * The connection a provider is being asked to judge.
++ * <p>
++ * Carries one consistent clock reading for every provider in a single pass, so two providers
++ * cannot disagree about "now" and produce a verdict that no single moment would support.
++ */
++public final class Candidate
++{
++
++    private final AddressProfile profile;
++    private final String host;
++    private final String username;
++    private final long now;
++    private final long token;
++
++    public Candidate(AddressProfile profile, String host, String username, long now)
++    {
++        this.profile = profile;
++        this.host = host;
++        this.username = username;
++        this.now = now;
++        this.token = profile.getToken();
++    }
++
++    /**
++     * Identifies the connection being judged.
++     * <p>
++     * The guard inspects a connection more than once, before and after the username arrives. This
++     * is how the ledger tells those two passes apart from two genuinely separate connections, so
++     * one noisy attempt cannot score itself twice.
++     * @return the token identifying the connection now being judged
++     */
++    public long getToken()
++    {
++        return token;
++    }
++
++    public AddressProfile getProfile()
++    {
++        return profile;
++    }
++
++    public String getHost()
++    {
++        return host;
++    }
++
++    /**
++     * @return the username, or null while the login packet has not been seen
++     */
++    public String getUsername()
++    {
++        return username;
++    }
++
++    public boolean hasUsername()
++    {
++        return username != null;
++    }
++
++    public long getNow()
++    {
++        return now;
++    }
++}
+diff --git a/multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/HandshakeLatencyProvider.java b/multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/HandshakeLatencyProvider.java
+new file mode 100644
+index 00000000..75e248ab
+--- /dev/null
++++ b/multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/HandshakeLatencyProvider.java
+@@ -0,0 +1,55 @@
++package dk.martinpugdal.multicord.guard.signal;
++
++import dk.martinpugdal.multicord.guard.GuardConfig;
++
++/**
++ * Measures how long this address took to get from an accepted socket to a login packet.
++ * <p>
++ * A real client on a working connection finishes in tens of milliseconds. Relayed bot traffic,
++ * deliberately delayed logins and clients queueing attempts to land together all sit far outside
++ * the budget, and the gap grows with how extreme the behaviour is.
++ * <p>
++ * Closing the window here means the number is the client's round trip to this proxy and nothing
++ * else, which is why this provider runs before the login is forwarded to a backend.
++ */
++public class HandshakeLatencyProvider implements SignalProvider
++{
++
++    private final GuardConfig config;
++
++    public HandshakeLatencyProvider(GuardConfig config)
++    {
++        this.config = config;
++    }
++
++    @Override
++    public SignalType type()
++    {
++        return SignalType.HANDSHAKE_LATENCY;
++    }
++
++    @Override
++    public boolean appliesTo(Candidate candidate)
++    {
++        return config.getHandshakeBudget() > 0 && candidate.getProfile().hasOpenHandshakeWindow();
++    }
++
++    @Override
++    public RiskSignal observe(Candidate candidate)
++    {
++        int elapsed = candidate.getProfile().closeHandshakeWindow( candidate.getNow() );
++        if ( elapsed < 0 )
++        {
++            return RiskSignal.none( type() );
++        }
++
++        int budget = config.getHandshakeBudget();
++        if ( elapsed <= budget )
++        {
++            return RiskSignal.none( type() );
++        }
++
++        double severity = Math.min( 1.0D, (double) ( elapsed - budget ) / budget );
++        return RiskSignal.of( type(), elapsed + "ms over " + budget + "ms", severity );
++    }
++}
+diff --git a/multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/NameReputationProvider.java b/multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/NameReputationProvider.java
+new file mode 100644
+index 00000000..7e9e8dc1
+--- /dev/null
++++ b/multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/NameReputationProvider.java
+@@ -0,0 +1,45 @@
++package dk.martinpugdal.multicord.guard.signal;
++
++import dk.martinpugdal.multicord.guard.GuardConfig;
++
++/**
++ * Measures whether the username is on an operator's blocklist.
++ * <p>
++ * Blunt on purpose. It only catches bot swarms that reuse a predictable name, and it is not a
++ * moderation system: a single match is meant to be enough to refuse, and a repeat offender to
++ * escalate to a block, because the list is the operator telling us they already know this name is
++ * bad.
++ */
++public class NameReputationProvider implements SignalProvider
++{
++
++    private final GuardConfig config;
++
++    public NameReputationProvider(GuardConfig config)
++    {
++        this.config = config;
++    }
++
++    @Override
++    public SignalType type()
++    {
++        return SignalType.NAME_REPUTATION;
++    }
++
++    @Override
++    public boolean appliesTo(Candidate candidate)
++    {
++        return candidate.hasUsername();
++    }
++
++    @Override
++    public RiskSignal observe(Candidate candidate)
++    {
++        if ( !config.isNameBlocked( candidate.getUsername() ) )
++        {
++            return RiskSignal.none( type() );
++        }
++
++        return RiskSignal.of( type(), "blocked name", 1.0D );
++    }
++}
+diff --git a/multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/RiskSignal.java b/multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/RiskSignal.java
+new file mode 100644
+index 00000000..8dd3943d
+--- /dev/null
++++ b/multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/RiskSignal.java
+@@ -0,0 +1,70 @@
++package dk.martinpugdal.multicord.guard.signal;
++
++/**
++ * One provider's opinion about one connection.
++ * <p>
++ * Providers never block, log or ban. They measure, and hand back a normalised severity. That
++ * separation is the whole point: it means no provider can make a policy decision, so adding one
++ * cannot silently change how the proxy reacts to an attack.
++ */
++public final class RiskSignal
++{
++
++    private final SignalType type;
++    private final String detail;
++    private final double severity;
++
++    private RiskSignal(SignalType type, String detail, double severity)
++    {
++        this.type = type;
++        this.detail = detail;
++        this.severity = severity;
++    }
++
++    /**
++     * Records an observation.
++     *
++     * @param type what was measured
++     * @param detail human readable context for the log line, may be null
++     * @param severity how far past normal this observation is, clamped to 0..1
++     * @return the recorded signal
++     */
++    public static RiskSignal of(SignalType type, String detail, double severity)
++    {
++        return new RiskSignal( type, detail, Math.max( 0.0D, Math.min( 1.0D, severity ) ) );
++    }
++
++    public static RiskSignal none(SignalType type)
++    {
++        return new RiskSignal( type, null, 0.0D );
++    }
++
++    public SignalType getType()
++    {
++        return type;
++    }
++
++    public String getDetail()
++    {
++        return detail;
++    }
++
++    public double getSeverity()
++    {
++        return severity;
++    }
++
++    /**
++     * @return the severity after the type's weight is applied
++     */
++    public double getWeightedSeverity()
++    {
++        return severity * type.getWeight();
++    }
++
++    @Override
++    public String toString()
++    {
++        return type.getKey() + ( ( detail != null ) ? ( " (" + detail + ")" ) : "" ) + " " + severity;
++    }
++}
+diff --git a/multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/SignalProvider.java b/multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/SignalProvider.java
+new file mode 100644
+index 00000000..269e8a17
+--- /dev/null
++++ b/multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/SignalProvider.java
+@@ -0,0 +1,37 @@
++package dk.martinpugdal.multicord.guard.signal;
++
++/**
++ * Measures one kind of suspicion.
++ * <p>
++ * Implementations are pure measurements: they read the {@link dk.martinpugdal.multicord.guard.AddressProfile},
++ * compare against a configured budget, and return a normalised severity. They hold no mutable
++ * state of their own and never take a decision about the connection.
++ */
++public interface SignalProvider
++{
++
++    /**
++     * @return the signal this provider produces, which is also its slot in the ledger
++     */
++    SignalType type();
++
++    /**
++     * Whether this provider has anything to say about this candidate yet.
++     * <p>
++     * The default accepts everything. Providers that need a username, or a latency measurement
++     * that has been closed, override this to return false until there is something real to read.
++     *
++     * @param candidate the connection being judged
++     * @return true if {@link #observe} will return a meaningful signal
++     */
++    default boolean appliesTo(Candidate candidate)
++    {
++        return true;
++    }
++
++    /**
++     * @param candidate the connection being judged
++     * @return how far past the budget this candidate is, never null
++     */
++    RiskSignal observe(Candidate candidate);
++}
+diff --git a/multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/SignalType.java b/multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/SignalType.java
+new file mode 100644
+index 00000000..70aae149
+--- /dev/null
++++ b/multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/SignalType.java
+@@ -0,0 +1,59 @@
++package dk.martinpugdal.multicord.guard.signal;
++
++/**
++ * The kinds of suspicion this proxy knows how to measure.
++ * <p>
++ * Each carries a weight in points, because the signals are not equally trustworthy. A name on a
++ * blocklist is close to conclusive; a momentary connection burst is circumstantial and has to
++ * accumulate before it counts for much. A provider reports severity from 0 to 1 and the weight
++ * turns that into points.
++ * <p>
++ * Whether an address is already mitigated is deliberately not a signal. Folding it in would mean
++ * the firewall signal could trigger the firewall, which is circular; the guard gates on it
++ * separately and never scores it.
++ */
++public enum SignalType
++{
++
++    /**
++     * Connection or ping rate past the budget this address was given.
++     */
++    VELOCITY( "velocity", 10 ),
++    /**
++     * Handshake round trip outside what a real client on a sane link produces.
++     */
++    HANDSHAKE_LATENCY( "handshake_latency", 10 ),
++    /**
++     * More distinct usernames completing login from one address than the operator allows.
++     */
++    ACCOUNT_FANOUT( "account_fanout", 12 ),
++    /**
++     * Username matched an operator blocklist.
++     */
++    NAME_REPUTATION( "name_reputation", 30 );
++
++    private final String key;
++    private final int weight;
++
++    SignalType(String key, int weight)
++    {
++        this.key = key;
++        this.weight = weight;
++    }
++
++    /**
++     * @return the stable name used in log output and mitigation reasons
++     */
++    public String getKey()
++    {
++        return key;
++    }
++
++    /**
++     * @return how many points a severity of 1.0 from this provider contributes
++     */
++    public int getWeight()
++    {
++        return weight;
++    }
++}
+diff --git a/multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/VelocityProvider.java b/multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/VelocityProvider.java
+new file mode 100644
+index 00000000..d0de3e3a
+--- /dev/null
++++ b/multicord/src/main/java/dk/martinpugdal/multicord/guard/signal/VelocityProvider.java
+@@ -0,0 +1,54 @@
++package dk.martinpugdal.multicord.guard.signal;
++
++import dk.martinpugdal.multicord.guard.GuardConfig;
++
++/**
++ * Measures how far past its budget an address is opening connections or sending pings.
++ * <p>
++ * Severity scales with how far over the budget is, so an address that reaches the limit and stops
++ * contributes almost nothing while one running at four times the limit maxes out. That is what
++ * lets the score model separate a burst from a flood instead of treating both as one boolean.
++ */
++public class VelocityProvider implements SignalProvider
++{
++
++    private final GuardConfig config;
++
++    public VelocityProvider(GuardConfig config)
++    {
++        this.config = config;
++    }
++
++    @Override
++    public SignalType type()
++    {
++        return SignalType.VELOCITY;
++    }
++
++    @Override
++    public RiskSignal observe(Candidate candidate)
++    {
++        int connectionBudget = config.getConnectionBudget();
++        int pingBudget = config.getPingBudget();
++
++        int over = 0;
++        if ( connectionBudget > 0 )
++        {
++            over = Math.max( over, candidate.getProfile().getConnectionRate() - connectionBudget );
++        }
++        if ( pingBudget > 0 )
++        {
++            over = Math.max( over, candidate.getProfile().getPingRate() - pingBudget );
++        }
++
++        if ( over <= 0 )
++        {
++            return RiskSignal.none( type() );
++        }
++
++        // Twice the budget is treated as fully severe.
++        int reference = Math.max( 1, Math.max( connectionBudget, pingBudget ) );
++        double severity = Math.min( 1.0D, (double) over / reference );
++        return RiskSignal.of( type(), over + " over budget", severity );
++    }
++}
+diff --git a/multicord/src/main/resources/multicord.yml b/multicord/src/main/resources/multicord.yml
+index ba7ee3be..e6b45d38 100644
+--- a/multicord/src/main/resources/multicord.yml
++++ b/multicord/src/main/resources/multicord.yml
+@@ -32,4 +32,128 @@ chained_proxy:
+   # så vanilla's 255 tegn afkorter handshaket, når denne proxy ikke er første
+   # hop. Standard hæves automatisk når support er slået til; en eksplicit
+   # værdi vinder altid.
+-  handshake_max_length: 255
+\ No newline at end of file
++  handshake_max_length: 255
++
++antibot:
++  # Master-kontakt. Slået fra er forbindelserne upåvirket af anti-bot-laget.
++  enabled: false
++
++  verdict:
++    # Hver måling lægger point på en samlet score, som taber halvdelen af sin
++    # vægt for hvert half_life. Et burst falder derfor væk af sig selv, når det
++    # stopper, mens en adresse der bliver ved med at fejle forskellige
++    # målinger bliver stående og krydser ban_at af sig selv.
++    #
++    # Når scoren passerer refuse_at afvises forbindelsen. Når den passerer
++    # ban_at afvises forbindelsen OG adressen bliver blokeret i ban_duration.
++    refuse_at: 25.0
++    ban_at: 50.0
++
++    # Millisekunder for et signal at tabe halvdelen af sin vægt.
++    # Hæver du den, husker en adresse længere. Sænk den, og reagerer guarden
++    # hurtigere men glemmer hurtigere.
++    half_life: 30000
++
++    # Hvor længe en adresse er blokeret, i millisekunder.
++    ban_duration: 600000
++
++    # Hvor længe en adresse skal være stille for at blive glemt.
++    # Dette er det der holder hukommelsen under kontrol under et angreb:
++    # uden det vokser profil-kortet med én indgang pr. adresse en bot har rørt,
++    # for evigt.
++    idle_timeout: 600000
++
++  budget:
++    # Hvor mange login-forbindelser én adresse må åbne pr. sekund.
++    # Dette er det modul der gør mest arbejde under et angreb: forbindelsen
++    # afvises før handshaken er fuldt dekodet.
++    connections_per_second: 3
++
++    # Hvor mange serverliste-pings én adresse må sende pr. sekund.
++    # Et status-ping er billigt at sende, så det er en billig måde at holde en
++    # proxy beskæftiget på.
++    pings_per_second: 3
++
++    # Hvor mange millisekunder handshake-run gennem proxyen må tage.
++    # En rigtig klient på en ordentlig forbindelse bruger snavel tiere.
++    # RELAYEDE OG FORSINKEDE FORBINDELSER ER DE VIGTIGSTE AT FANGE HER.
++    handshake_ms: 900
++
++    # Hvor mange forskellige brugernavn der må gennemføre login fra én adresse.
++    # En person har legitimt nogle få konti. En kontofarm cykler gennem
++    # hundredvis af navne fra én vært, og det er typisk det her fanger.
++    accounts_per_address: 3
++
++  lists:
++    # adresser der altid slipper igennem.
++    # Understøtter tre formater:
++    #   1.2.3.4        enkelt adresse
++    #   1.2.3.0/24     CIDR-blok
++    #   1.2.3.*        glob
++    # Udelukkende: der slås aldrig op på DNS fra denne sti.
++    address_whitelist: []
++
++    # brugernavn der altid slipper igennem, uanset adresse.
++    # Tastatur: Ja, du kan komme til at låge dig selv ude, hvis du har en
++    # spiller hedder det samme som en, du vil fange.
++    # Kun hele navne - ingen wildcards, da klienten selv vælger sit navn.
++    name_whitelist: []
++
++    # brugernavn der scores som mistænksomt.
++    # Store og små bogstaver er ligegyldige. To formater:
++    #   badbot         præcis det navn
++    #   "spam*"        glob, hvor * er vilkårligt mange tegn
++    # Husk anførselstegn om globs: YAML fejler på en linje der starter med *.
++    name_blocklist: []
++
++  firewall:
++    # ipset kræver Linux, root og ipset-binæren.
++    # Når det er slået til, skriver guarden blokeringer ind i et ipset-sæt,
++    # så kernen dropper pakkerne. Uden det afvises forbindelsen stadig, men
++    # først efter at kernen har accepteret socket'en - et angreb stort nok til
++    # at fylde accept-køen slipper stadig igennem.
++    #
++    # ipset alene følter ikke noget. Du skal selv pege din firewall-regel på
++    # sættet, for eksempel:
++    #   iptables -A INPUT -m set --match-set multicord src -j DROP
++    ipset: false
++
++    # Navnet på ipset-sættet. Skal matche din egen firewall-regel.
++    set_name: multicord
++
++# ─────────────────────────────────────────────────────────────────────────────
++# Hvilken adresse dømmes?
++#
++# Når denne proxy står bag en anden proxy (chained_proxy.support ovenfor),
++# ankommer ALLE spillere på den forreste proxies adresse. Uden forhindring ville
++# budgetterne ovenfor måle hele spillerbestanden som én adresse og låse den ude.
++#
++# Derfor: når handshaket faktisk indeholdt en videresendt adresse, dømmes den i
++# stedet for socketens. Det kræver at den forreste proxy reelt videresender den,
++# hvilket BungeeCord gør automatisk via ip_forward. Bruger du en anden løsning,
++# så sørg for at den gør det - ellers ser alle dine spillere ud til at komme fra
++# proxyens adresse, og du kan ikke skelne dem fra hinanden.
++#
++# Der er ingen indstilling til dette. Det følger chained_proxy.support, fordi
++# guarden ikke har nogen mening om chained proxies.
++# ─────────────────────────────────────────────────────────────────────────────
++
++# ─────────────────────────────────────────────────────────────────────────────
++# GEYSER OG BEDROCK
++#
++# Denne guard har INGEN automatisk Bedrock-genkendelse, og det er med vilje.
++#
++# Den oplagtte løsning er at kigge efter Floodgates Netty-kanal-attribut
++# "floodgate-player". Problemet er at attributten sættes på den kanal
++# Floodgate selv håndterer - og Floodgate kører som plugin på
++# backend-serveren. BungeeCord ser den kanal aldrig, så tjekket ville aldrig
++# ramme, uanset om du har Geyser kørende.
++#
++# Gør derfor dette i stedet:
++#
++#   1. Find den adresse Geyser forbinder til din proxy FRA (dens egress-IP).
++#      Hvis den er dynamisk, så overvej at reserve en statisk til den.
++#   2. Sæt den i antibot.lists.address_whitelist ovenfor, gerne som CIDR.
++#
++# Det virker faktisk. Det attribut-tjek gør ikke.
++# ─────────────────────────────────────────────────────────────────────────────
+\ No newline at end of file
+diff --git a/proxy/src/main/java/net/md_5/bungee/BungeeCord.java b/proxy/src/main/java/net/md_5/bungee/BungeeCord.java
+index efcf21f4..314a11de 100644
+--- a/proxy/src/main/java/net/md_5/bungee/BungeeCord.java
++++ b/proxy/src/main/java/net/md_5/bungee/BungeeCord.java
+@@ -6,6 +6,9 @@ import com.google.common.collect.Iterables;
+ import com.google.common.collect.Lists;
+ import com.google.common.collect.Sets;
+ import com.google.common.util.concurrent.ThreadFactoryBuilder;
++import dk.martinpugdal.multicord.MultiCordConfig;
++import dk.martinpugdal.multicord.guard.Guard;
++import dk.martinpugdal.multicord.guard.GuardConfig;
+ import io.netty.bootstrap.ServerBootstrap;
+ import io.netty.channel.Channel;
+ import io.netty.channel.ChannelException;
+@@ -153,6 +156,12 @@ public class BungeeCord extends ProxyServer
+     private final Logger logger;
+     @Getter
+     private ConnectionThrottle connectionThrottle;
++    /**
++     * MultiCord's anti-bot layer. Null when it failed to start, in which case the connection path
++     * must behave exactly as plain BungeeCord rather than refuse traffic it cannot judge.
++     */
++    @Getter
++    private Guard guard;
+     private final ModuleManager moduleManager = new ModuleManager();
+ 
+     {
+@@ -298,6 +307,8 @@ public class BungeeCord extends ProxyServer
+         {
+             connectionThrottle = new ConnectionThrottle( config.getThrottle(), config.getThrottleLimit() );
+         }
++
++        startGuard();
+         startListeners();
+ 
+         saveThread.scheduleAtFixedRate( new TimerTask()
+@@ -323,6 +334,34 @@ public class BungeeCord extends ProxyServer
+         } );
+     }
+ 
++    /**
++     * Builds the anti-bot layer from {@code multicord-antibot.yml}.
++     * <p>
++     * Called at startup and again on reload. A failure is deliberately not fatal: an operator with
++     * a malformed anti-bot file needs a running proxy to go and fix it, not a boot loop, so we log
++     * and carry on with the guard null and the connection path behaving like plain BungeeCord.
++     */
++    private void startGuard()
++    {
++        if ( guard != null )
++        {
++            guard.shutdown();
++            guard = null;
++        }
++
++        try
++        {
++            GuardConfig guardConfig = MultiCordConfig.load( new File( MultiCordConfig.FILE_NAME ), getLogger() )
++                    .getAntiBot();
++            guard = new Guard( guardConfig, getLogger() );
++            getLogger().info( "MultiCord AntiBot: " + String.join( ", ", guardConfig.describe() ) );
++        } catch ( Throwable ex )
++        {
++            guard = null;
++            getLogger().log( Level.SEVERE, "Could not start AntiBot, running without it. See " + MultiCordConfig.FILE_NAME, ex );
++        }
++    }
++
+     public void startListeners()
+     {
+         for ( final ListenerInfo info : config.getListeners() )
+diff --git a/proxy/src/main/java/net/md_5/bungee/connection/InitialHandler.java b/proxy/src/main/java/net/md_5/bungee/connection/InitialHandler.java
+index f5b41538..b24d98c2 100644
+--- a/proxy/src/main/java/net/md_5/bungee/connection/InitialHandler.java
++++ b/proxy/src/main/java/net/md_5/bungee/connection/InitialHandler.java
+@@ -3,6 +3,9 @@ package net.md_5.bungee.connection;
+ import com.google.common.base.Preconditions;
+ import com.google.gson.Gson;
+ import com.google.gson.JsonSyntaxException;
++import dk.martinpugdal.multicord.guard.AddressRegistry;
++import dk.martinpugdal.multicord.guard.Guard;
++import dk.martinpugdal.multicord.guard.Verdict;
+ import io.netty.buffer.Unpooled;
+ import java.math.BigInteger;
+ import java.net.InetSocketAddress;
+@@ -168,6 +171,48 @@ public class InitialHandler extends PacketHandler implements PendingConnection
+     private String forwardedAddress;
+     private Property[] forwardedProperties = new Property[0];
+ 
++    /**
++     * When the socket was accepted. The guard measures the handshake round trip from here, and
++     * needs the instant rather than the moment it gets around to looking.
++     */
++    private long acceptedAt;
++
++    /**
++     * The address MultiCord's guard should judge this connection by.
++     * <p>
++     * Normally the socket address. Behind a chained proxy that is the upstream proxy rather than
++     * the player, and per-address budgets would then treat the entire player base behind it as one
++     * address and lock it all out. So when the handshake actually carried a forwarded address we
++     * judge that address instead.
++     * <p>
++     * Keyed off {@code chained_proxy.support} rather than a setting of the guard's own. Which
++     * address to judge is this class's decision, because this is the class that knows what the
++     * handshake contained; the guard is handed an address and has no opinion on where it came from.
++     *
++     * @return the address key, or null when there is no guard or nothing to judge
++     */
++    private String guardHost()
++    {
++        Guard guard = bungee.getGuard();
++        if ( guard == null || !guard.getConfig().isEnabled() )
++        {
++            return null;
++        }
++
++        if ( forwarded && bungee.getConfig().isChainedProxySupport() && forwardedAddress != null )
++        {
++            // Resolve the forwarded address to a literal so it keys under the same profile as a
++            // direct connection would, instead of getting a budget of its own.
++            String key = AddressRegistry.literalKey( forwardedAddress );
++            if ( key != null )
++            {
++                return key;
++            }
++        }
++
++        return AddressRegistry.key( getSocketAddress() );
++    }
++
+     /**
+      * Parse the {@code \0}-separated handshake tail as player identity forwarded by an upstream
+      * proxy, in the form {@code host\0address\0uuid[\0properties]}.
+@@ -279,6 +324,7 @@ public class InitialHandler extends PacketHandler implements PendingConnection
+     public void connected(ChannelWrapper channel) throws Exception
+     {
+         this.ch = channel;
++        this.acceptedAt = System.currentTimeMillis();
+     }
+ 
+     @Override
+@@ -499,7 +545,22 @@ public class InitialHandler extends PacketHandler implements PendingConnection
+         switch ( handshake.getRequestedProtocol() )
+         {
+             case 1:
+-                // Ping
++                // Ping. A status ping costs almost nothing to send, so floods of them are a
++                // classic cheap way to keep a proxy busy. Count it, and let the guard refuse it
++                // on the same terms as a login attempt.
++                Guard statusGuard = bungee.getGuard();
++                if ( statusGuard != null && statusGuard.getConfig().isEnabled() )
++                {
++                    String statusHost = guardHost();
++                    statusGuard.notePing( statusHost );
++                    Verdict statusVerdict = statusGuard.inspect( statusHost, null );
++                    if ( !statusVerdict.isAllowed() )
++                    {
++                        disconnect( bungee.getTranslation( "antibot_rejected" ) );
++                        return;
++                    }
++                }
++
+                 if ( bungee.getConfig().isLogPings() )
+                 {
+                     bungee.getLogger().log( Level.INFO, "{0} has pinged", this );
+@@ -510,6 +571,24 @@ public class InitialHandler extends PacketHandler implements PendingConnection
+             case 2:
+             case 3:
+                 transferred = handshake.getRequestedProtocol() == 3;
++
++                // Register with the guard and give it a first look here, before we go on to decode
++                // the rest of the login. Everything judgeable without a username is judged at this
++                // point, which is where turning an attack away actually costs the attacker more
++                // than it costs us.
++                Guard guard = bungee.getGuard();
++                if ( guard != null && guard.getConfig().isEnabled() )
++                {
++                    String host = guardHost();
++                    guard.noteConnection( host, acceptedAt );
++                    Verdict verdict = guard.inspect( host, null );
++                    if ( !verdict.isAllowed() )
++                    {
++                        disconnect( bungee.getTranslation( "antibot_rejected" ) );
++                        return;
++                    }
++                }
++
+                 // Login
+                 bungee.getLogger().log( Level.INFO, "{0} has connected", this );
+                 thisState = State.USERNAME;
+@@ -576,6 +655,20 @@ public class InitialHandler extends PacketHandler implements PendingConnection
+ 
+         this.loginRequest = loginRequest;
+ 
++        // Now we finally know who is connecting, the guard can judge the checks that were waiting
++        // on a username. Everything it could already see was judged during the handshake.
++        Guard loginGuard = bungee.getGuard();
++        if ( loginGuard != null && loginGuard.getConfig().isEnabled() )
++        {
++            String host = guardHost();
++            Verdict verdict = loginGuard.inspect( host, loginRequest.getData() );
++            if ( !verdict.isAllowed() )
++            {
++                disconnect( bungee.getTranslation( "antibot_rejected" ) );
++                return;
++            }
++        }
++
+         int limit = BungeeCord.getInstance().config.getPlayerLimit();
+         if ( limit > 0 && bungee.getOnlineCount() >= limit )
+         {
+diff --git a/proxy/src/main/resources/messages.properties b/proxy/src/main/resources/messages.properties
+index c0a41fb0..b2dd5279 100644
+--- a/proxy/src/main/resources/messages.properties
++++ b/proxy/src/main/resources/messages.properties
+@@ -1,4 +1,5 @@
+ alert=\u00a78[\u00a74Alert\u00a78]\u00a7r 
++antibot_rejected=\u00a7cConnection rejected.
+ already_connected=\u00a7cYou are already connected to this server!
+ already_connected_proxy=\u00a7cYou are already connected to this proxy!
+ already_connecting=\u00a7cAlready connecting to this server!
+-- 
+2.45.1.windows.1
+

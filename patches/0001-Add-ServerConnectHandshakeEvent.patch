@@ -1,0 +1,113 @@
+From 66f1824239cd1d8fae8a8f2c4c3935f7644fbeed Mon Sep 17 00:00:00 2001
+From: MultiCord <dev@multicord.local>
+Date: Sun, 11 Oct 2026 16:04:37 +0200
+Subject: [PATCH 1/7] Add ServerConnectHandshakeEvent
+
+Fires just before the rewritten handshake is written to a backend server,
+after IP forwarding has been applied. Lets plugins rewrite what the backend
+sees, e.g. masking the forwarded address.
+
+Synchronous and cancellable by design: the write happens immediately after the
+event returns, so a plugin that blocks or forgets to respond cannot strand the
+player.
+---
+ .../event/ServerConnectHandshakeEvent.java    | 54 +++++++++++++++++++
+ .../java/net/md_5/bungee/ServerConnector.java | 13 ++++-
+ 2 files changed, 66 insertions(+), 1 deletion(-)
+ create mode 100644 api/src/main/java/net/md_5/bungee/api/event/ServerConnectHandshakeEvent.java
+
+diff --git a/api/src/main/java/net/md_5/bungee/api/event/ServerConnectHandshakeEvent.java b/api/src/main/java/net/md_5/bungee/api/event/ServerConnectHandshakeEvent.java
+new file mode 100644
+index 00000000..9d17e488
+--- /dev/null
++++ b/api/src/main/java/net/md_5/bungee/api/event/ServerConnectHandshakeEvent.java
+@@ -0,0 +1,54 @@
++package net.md_5.bungee.api.event;
++
++import lombok.Data;
++import lombok.EqualsAndHashCode;
++import lombok.ToString;
++import net.md_5.bungee.api.config.ServerInfo;
++import net.md_5.bungee.api.connection.ProxiedPlayer;
++import net.md_5.bungee.api.plugin.Cancellable;
++import net.md_5.bungee.api.plugin.Event;
++import net.md_5.bungee.protocol.packet.Handshake;
++
++/**
++ * Event called when the proxy is about to send the rewritten handshake packet to a backend server.
++ * <br>
++ * This is the last point at which the handshake can be altered. By the time this event is fired the
++ * proxy has already applied IP forwarding, so the host field may carry a
++ * <code>\0</code>-separated tail of the form
++ * <code>host\0ip\0uuid\0properties</code>. Plugins that need to rewrite forwarded data (for
++ * example substituting a masked or otherwise rewritten address) should do it here rather than by
++ * touching the connection directly.
++ * <br>
++ * This event is called on the connection's event loop, so handling should be <b>fast</b>. Work that
++ * requires I/O should be performed ahead of time and only looked up here.
++ */
++@Data
++@ToString(callSuper = false)
++@EqualsAndHashCode(callSuper = false)
++public class ServerConnectHandshakeEvent extends Event implements Cancellable
++{
++
++    /**
++     * Cancelled state. Cancelling aborts the connection to the backend; no handshake is written.
++     */
++    private boolean cancelled;
++    /**
++     * The backend this handshake is being sent to.
++     */
++    private final ServerInfo server;
++    /**
++     * The handshake as originally constructed by the proxy, before any plugin modification.
++     */
++    private final Handshake originalHandshake;
++    /**
++     * The handshake that will actually be written. Mutate this to change what the backend sees.
++     */
++    private final Handshake modifiedHandshake;
++
++    public ServerConnectHandshakeEvent(ServerInfo server, Handshake originalHandshake, Handshake modifiedHandshake)
++    {
++        this.server = server;
++        this.originalHandshake = originalHandshake;
++        this.modifiedHandshake = modifiedHandshake;
++    }
++}
+\ No newline at end of file
+diff --git a/proxy/src/main/java/net/md_5/bungee/ServerConnector.java b/proxy/src/main/java/net/md_5/bungee/ServerConnector.java
+index f08b454c..83ca511f 100644
+--- a/proxy/src/main/java/net/md_5/bungee/ServerConnector.java
++++ b/proxy/src/main/java/net/md_5/bungee/ServerConnector.java
+@@ -18,6 +18,7 @@ import net.md_5.bungee.api.ProxyServer;
+ import net.md_5.bungee.api.chat.BaseComponent;
+ import net.md_5.bungee.api.config.ServerInfo;
+ import net.md_5.bungee.api.event.ServerConnectEvent;
++import net.md_5.bungee.api.event.ServerConnectHandshakeEvent;
+ import net.md_5.bungee.api.event.ServerConnectedEvent;
+ import net.md_5.bungee.api.event.ServerKickEvent;
+ import net.md_5.bungee.api.event.ServerSwitchEvent;
+@@ -130,7 +131,17 @@ public class ServerConnector extends PacketHandler
+             copiedHandshake.setHost( copiedHandshake.getHost() + user.getExtraDataInHandshake() );
+         }
+ 
+-        channel.write( copiedHandshake );
++        // Last chance for plugins to rewrite what the backend is about to see.
++        ServerConnectHandshakeEvent handshakeEvent = new ServerConnectHandshakeEvent( target, originalHandshake, copiedHandshake );
++        bungee.getPluginManager().callEvent( handshakeEvent );
++
++        if ( handshakeEvent.isCancelled() )
++        {
++            channel.close();
++            return;
++        }
++
++        channel.write( handshakeEvent.getModifiedHandshake() );
+ 
+         channel.setProtocol( Protocol.LOGIN );
+         channel.write( new LoginRequest( user.getName(), null, user.getRewriteId() ) );
+-- 
+2.45.1.windows.1
+

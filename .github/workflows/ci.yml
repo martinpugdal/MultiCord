@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [ "master", "multicord/*" ]
+  pull_request:
+    branches: [ "master" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build & Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          # Repoet har ingen pom.xml - den kommer først med upstream-klonen
+          cache-dependency-path: patches/*.patch
+
+      # Kloner seneste upstream, applicerer patches/ og bygger. Fejler hvis en
+      # patch ikke længere passer oven på upstream.
+      - name: Build
+        run: bash scripts/build.sh
+
+      - name: Unit tests
+        run: mvn -B test -pl protocol,proxy,multicord -am
+        working-directory: work/BungeeCord
+
+      - name: Single-proxy test
+        run: bash test/run-test.sh
+
+      - name: Chain test (real two-proxy chain)
+        run: bash test/run-chain-test.sh
+
+      - name: Guard test
+        run: bash test/run-guard-test.sh
+
+      - name: Upload MultiCord jar
+        uses: actions/upload-artifact@v5
+        with:
+          name: MultiCord-jar
+          path: work/BungeeCord/bootstrap/target/MultiCord-*.jar
+          if-no-files-found: error
+          retention-days: 7

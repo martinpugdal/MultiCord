@@ -1,0 +1,62 @@
+From 9f9b73784bce99403d0cf17a1d728c885cd9abdf Mon Sep 17 00:00:00 2001
+From: MultiCord <dev@multicord.local>
+Date: Sun, 11 Oct 2026 16:37:45 +0200
+Subject: [PATCH 5/7] Allow a repeated Login packet when fronting another proxy
+
+A second Login on the downstream channel normally means the client is
+speaking out of turn, and is rejected. When this proxy sits in front of
+another one, the login it already handled belongs to that proxy's own
+session, so the check is skipped when chained_proxy_support_downstream is on.
+
+Default is unchanged, so existing setups behave exactly as before.
+---
+ .../java/net/md_5/bungee/api/ProxyConfig.java    | 16 ++++++++++++++++
+ .../md_5/bungee/connection/DownstreamBridge.java |  5 ++++-
+ 2 files changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/api/src/main/java/net/md_5/bungee/api/ProxyConfig.java b/api/src/main/java/net/md_5/bungee/api/ProxyConfig.java
+index 2e41b4c4..aad34730 100644
+--- a/api/src/main/java/net/md_5/bungee/api/ProxyConfig.java
++++ b/api/src/main/java/net/md_5/bungee/api/ProxyConfig.java
+@@ -119,6 +119,22 @@ public interface ProxyConfig
+     @Deprecated
+     String getFavicon();
+ 
++    /**
++     * Whether this proxy accepts player identity already forwarded by a proxy in front of it,
++     * in the handshake's {@code \0}-separated tail.
++     *
++     * @return chained proxy support
++     */
++    boolean isChainedProxySupport();
++
++    /**
++     * Whether this proxy sits in front of another proxy, and must therefore tolerate a
++     * repeated Login packet on the downstream channel.
++     *
++     * @return chained downstream proxy support
++     */
++    boolean isChainedProxySupportDownstream();
++
+     /**
+      * The favicon used for the server ping list.
+      *
+diff --git a/proxy/src/main/java/net/md_5/bungee/connection/DownstreamBridge.java b/proxy/src/main/java/net/md_5/bungee/connection/DownstreamBridge.java
+index 29c70b46..18614ac0 100644
+--- a/proxy/src/main/java/net/md_5/bungee/connection/DownstreamBridge.java
++++ b/proxy/src/main/java/net/md_5/bungee/connection/DownstreamBridge.java
+@@ -827,7 +827,10 @@ public class DownstreamBridge extends PacketHandler
+     @Override
+     public void handle(Login login) throws Exception
+     {
+-        Preconditions.checkState( !receivedLogin, "Not expecting login" );
++        // A second Login normally means the client is speaking out of turn. When this proxy is
++        // itself fronting another one, the login it already handled belongs to that upstream
++        // proxy's own session, not to a duplicate from the client.
++        Preconditions.checkState( bungee.getConfig().isChainedProxySupportDownstream() || !receivedLogin, "Not expecting login" );
+ 
+         receivedLogin = true;
+         ServerConnector.handleLogin( bungee, server.getCh(), con, server.getInfo(), null, server, login );
+-- 
+2.45.1.windows.1
+

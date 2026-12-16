@@ -1,0 +1,173 @@
+From a26072e2fe077916b8a8de2eddf3ed8978af4b2a Mon Sep 17 00:00:00 2001
+From: MultiCord <dev@multicord.local>
+Date: Sun, 11 Oct 2026 16:04:41 +0200
+Subject: [PATCH 3/7] Read chained-proxy support from multicord.yml
+
+Expose chained_proxy.support, chained_proxy.support_downstream and the
+handshake host length limit, and apply the limit to the protocol module.
+
+Every chained proxy hop appends to the handshake host field, and Forge appends a
+mod list on top of that, so the vanilla 255 character limit truncates the
+handshake once this proxy is not the first hop. The default is therefore raised
+whenever chaining is on, while an explicit handshake_max_length still wins.
+
+These settings now come from multicord.yml rather than config.yml. Keeping the
+fork's settings in upstream's file would mean re-merging them by hand on every
+upgrade, and would leave an operator unable to tell their own settings apart
+from the proxy's.
+
+The protocol module has no access to proxy configuration, so the limit is a
+static set at startup rather than a per-instance field.
+---
+ .../event/ServerConnectHandshakeEvent.java    |  3 +--
+ .../multicord/MultiCordConfig.java            |  5 +++-
+ .../bungee/protocol/packet/Handshake.java     | 26 +++++++++++++++++--
+ proxy/pom.xml                                 |  6 +++++
+ .../net/md_5/bungee/conf/Configuration.java   | 12 +++++++++
+ 5 files changed, 47 insertions(+), 5 deletions(-)
+
+diff --git a/api/src/main/java/net/md_5/bungee/api/event/ServerConnectHandshakeEvent.java b/api/src/main/java/net/md_5/bungee/api/event/ServerConnectHandshakeEvent.java
+index 9d17e488..9f52bc90 100644
+--- a/api/src/main/java/net/md_5/bungee/api/event/ServerConnectHandshakeEvent.java
++++ b/api/src/main/java/net/md_5/bungee/api/event/ServerConnectHandshakeEvent.java
+@@ -4,7 +4,6 @@ import lombok.Data;
+ import lombok.EqualsAndHashCode;
+ import lombok.ToString;
+ import net.md_5.bungee.api.config.ServerInfo;
+-import net.md_5.bungee.api.connection.ProxiedPlayer;
+ import net.md_5.bungee.api.plugin.Cancellable;
+ import net.md_5.bungee.api.plugin.Event;
+ import net.md_5.bungee.protocol.packet.Handshake;
+@@ -51,4 +50,4 @@ public class ServerConnectHandshakeEvent extends Event implements Cancellable
+         this.originalHandshake = originalHandshake;
+         this.modifiedHandshake = modifiedHandshake;
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/multicord/src/main/java/dk/martinpugdal/multicord/MultiCordConfig.java b/multicord/src/main/java/dk/martinpugdal/multicord/MultiCordConfig.java
+index 80aa7e9b..4b726092 100644
+--- a/multicord/src/main/java/dk/martinpugdal/multicord/MultiCordConfig.java
++++ b/multicord/src/main/java/dk/martinpugdal/multicord/MultiCordConfig.java
+@@ -108,6 +108,9 @@ public class MultiCordConfig
+      * <p>
+      * Reported rather than written, because writing would destroy the comments that make the file
+      * usable. Falling back to a default silently would be the failure mode to avoid.
++     *
++     * @param config the loaded file
++     * @param logger where to report the gaps
+      */
+     private static void reportMissing(Configuration config, Logger logger)
+     {
+@@ -166,4 +169,4 @@ public class MultiCordConfig
+     {
+         return handshakeMaxLength;
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/protocol/src/main/java/net/md_5/bungee/protocol/packet/Handshake.java b/protocol/src/main/java/net/md_5/bungee/protocol/packet/Handshake.java
+index 10f14c66..fb8672eb 100644
+--- a/protocol/src/main/java/net/md_5/bungee/protocol/packet/Handshake.java
++++ b/protocol/src/main/java/net/md_5/bungee/protocol/packet/Handshake.java
+@@ -21,12 +21,34 @@ public class Handshake extends DefinedPacket
+     private int port;
+     private int requestedProtocol;
+ 
++    /**
++     * Maximum number of characters accepted for the handshake host field.
++     *
++     * <p>The vanilla client sends at most 255. When this proxy sits behind another proxy that
++     * forwards player identity ({@code host\0ip\0uuid\0properties}), the host field grows with
++     * every chained hop, and Forge appends a mod list on top of it. Raise this when
++     * {@code chained_proxy_support} is enabled.
++     */
++    private static volatile int maxHostLength = 255;
++
++    public static void setMaxHostLength(int maxHostLength)
++    {
++        Handshake.maxHostLength = maxHostLength;
++    }
++
++    public static int getMaxHostLength()
++    {
++        return maxHostLength;
++    }
++
+     @Override
+     public void read(ByteBuf buf)
+     {
+         protocolVersion = readVarInt( buf );
+-        // 26.4 raised the limit as the host may now carry additional connection properties (host?key=value)
+-        host = readString( buf, ( protocolVersion >= ProtocolConstants.MINECRAFT_26_4 ) ? 1024 : 255 );
++        // 26.4 raised the limit as the host may now carry additional connection properties (host?key=value).
++        // Keep the larger of that and the MultiCord chained-proxy limit.
++        int hostLimit = ( protocolVersion >= ProtocolConstants.MINECRAFT_26_4 ) ? 1024 : 255;
++        host = readString( buf, Math.max( hostLimit, maxHostLength ) );
+         port = buf.readUnsignedShort();
+         requestedProtocol = readVarInt( buf );
+     }
+diff --git a/proxy/pom.xml b/proxy/pom.xml
+index 9fe6f3b8..d7270142 100644
+--- a/proxy/pom.xml
++++ b/proxy/pom.xml
+@@ -70,6 +70,12 @@
+             <version>${project.version}</version>
+             <scope>compile</scope>
+         </dependency>
++        <dependency>
++            <groupId>dk.martinpugdal.multicord</groupId>
++            <artifactId>multicord</artifactId>
++            <version>${project.version}</version>
++            <scope>compile</scope>
++        </dependency>
+         <dependency>
+             <groupId>net.md-5</groupId>
+             <artifactId>bungeecord-log</artifactId>
+diff --git a/proxy/src/main/java/net/md_5/bungee/conf/Configuration.java b/proxy/src/main/java/net/md_5/bungee/conf/Configuration.java
+index b16d24e1..4aeec7ab 100644
+--- a/proxy/src/main/java/net/md_5/bungee/conf/Configuration.java
++++ b/proxy/src/main/java/net/md_5/bungee/conf/Configuration.java
+@@ -1,6 +1,7 @@
+ package net.md_5.bungee.conf;
+ 
+ import com.google.common.base.Preconditions;
++import dk.martinpugdal.multicord.MultiCordConfig;
+ import java.io.File;
+ import java.io.IOException;
+ import java.util.Arrays;
+@@ -16,6 +17,7 @@ import net.md_5.bungee.api.ProxyServer;
+ import net.md_5.bungee.api.config.ConfigurationAdapter;
+ import net.md_5.bungee.api.config.ListenerInfo;
+ import net.md_5.bungee.api.config.ServerInfo;
++import net.md_5.bungee.protocol.packet.Handshake;
+ import net.md_5.bungee.util.CaseInsensitiveMap;
+ import net.md_5.bungee.util.CaseInsensitiveSet;
+ 
+@@ -70,6 +72,9 @@ public class Configuration implements ProxyConfig
+     private boolean rejectTransfers;
+     private int maxPacketsPerSecond = 1 << 12;
+     private int maxPacketDataPerSecond = 1 << 25;
++    private boolean chainedProxySupport;
++    private boolean chainedProxySupportDownstream;
++    private int handshakeMaxLength = 255;
+ 
+     public void load()
+     {
+@@ -109,6 +114,13 @@ public class Configuration implements ProxyConfig
+         maxPacketsPerSecond = adapter.getInt( "max_packets_per_second", maxPacketsPerSecond );
+         maxPacketDataPerSecond = adapter.getInt( "max_packets_data_per_second", maxPacketDataPerSecond );
+ 
++        // MultiCord's own settings live in multicord.yml, not here. See MultiCordConfig for why.
++        MultiCordConfig multiCord = MultiCordConfig.load( new File( MultiCordConfig.FILE_NAME ), ProxyServer.getInstance().getLogger() );
++        chainedProxySupport = multiCord.isChainedProxySupport();
++        chainedProxySupportDownstream = multiCord.isChainedProxySupportDownstream();
++        handshakeMaxLength = multiCord.getHandshakeMaxLength();
++        Handshake.setMaxHostLength( handshakeMaxLength );
++
+         disabledCommands = new CaseInsensitiveSet( (Collection<String>) adapter.getList( "disabled_commands", Arrays.asList( "disabledcommandhere" ) ) );
+ 
+         Preconditions.checkArgument( listeners != null && !listeners.isEmpty(), "No listeners defined." );
+-- 
+2.45.1.windows.1
+

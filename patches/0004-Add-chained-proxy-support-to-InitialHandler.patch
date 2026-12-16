@@ -1,0 +1,166 @@
+From 320e58789a22dbf3bb8504e46848125d2c92e89a Mon Sep 17 00:00:00 2001
+From: MultiCord <dev@multicord.local>
+Date: Sun, 11 Oct 2026 16:29:08 +0200
+Subject: [PATCH 4/7] Add chained-proxy support to InitialHandler
+
+When chained_proxy_support is on, parse the \0-separated handshake tail as
+player identity forwarded by an upstream proxy and skip the Mojang
+authentication round trip, since the proxy in front already did it.
+
+Parsed from the end so the hop count does not matter, and fails closed: a
+Forge client's FML token or any malformed tail is left alone and still goes
+through normal authentication.
+---
+ .../bungee/connection/InitialHandler.java     | 101 +++++++++++++++++-
+ 1 file changed, 98 insertions(+), 3 deletions(-)
+
+diff --git a/proxy/src/main/java/net/md_5/bungee/connection/InitialHandler.java b/proxy/src/main/java/net/md_5/bungee/connection/InitialHandler.java
+index 63215591..6552eab9 100644
+--- a/proxy/src/main/java/net/md_5/bungee/connection/InitialHandler.java
++++ b/proxy/src/main/java/net/md_5/bungee/connection/InitialHandler.java
+@@ -2,6 +2,7 @@ package net.md_5.bungee.connection;
+ 
+ import com.google.common.base.Preconditions;
+ import com.google.gson.Gson;
++import com.google.gson.JsonSyntaxException;
+ import io.netty.buffer.Unpooled;
+ import java.math.BigInteger;
+ import java.net.InetSocketAddress;
+@@ -62,6 +63,7 @@ import net.md_5.bungee.protocol.PacketWrapper;
+ import net.md_5.bungee.protocol.Protocol;
+ import net.md_5.bungee.protocol.ProtocolConstants;
+ import net.md_5.bungee.protocol.data.PlayerPublicKey;
++import net.md_5.bungee.protocol.data.Property;
+ import net.md_5.bungee.protocol.packet.ApplyOptions;
+ import net.md_5.bungee.protocol.packet.CookieRequest;
+ import net.md_5.bungee.protocol.packet.CookieResponse;
+@@ -157,6 +159,86 @@ public class InitialHandler extends PacketHandler implements PendingConnection
+     private boolean transferred;
+     private UserConnection userCon;
+ 
++    /**
++     * Whether {@code chained_proxy_support} is on and the handshake tail was recognised as
++     * player identity forwarded by a proxy in front of us.
++     */
++    private boolean forwarded;
++    private UUID forwardedUniqueId;
++    private String forwardedAddress;
++    private Property[] forwardedProperties = new Property[0];
++
++    /**
++     * Parse the {@code \0}-separated handshake tail as player identity forwarded by an upstream
++     * proxy, in the form {@code host\0address\0uuid[\0properties]}.
++     * <p>
++     * Parsed from the end so the number of chained hops does not matter: with N hops there are N
++     * such segments and we always want the one written by the proxy directly in front of us.
++     * <p>
++     * Fails closed. Anything that does not parse as an address plus a UUID is ignored, which is
++     * what keeps a Forge client's {@code \0FML\0} token from being mistaken for a proxy hop, and
++     * what keeps a malformed tail from disabling authentication.
++     */
++    private void readForwardedData()
++    {
++        if ( !bungee.config.isChainedProxySupport() )
++        {
++            return;
++        }
++
++        String data = this.extraDataInHandshake;
++        if ( data == null || data.isEmpty() || data.charAt( 0 ) != '\0' )
++        {
++            return;
++        }
++
++        String[] split = data.split( "\0", -1 );
++
++        // Need at least address and uuid; the trailing segment carries the profile properties.
++        if ( split.length < 3 )
++        {
++            return;
++        }
++
++        int lastIndex = split.length - 1;
++        String address = split[lastIndex - 2];
++        String rawUuid = split[lastIndex - 1];
++        String properties = split[lastIndex];
++
++        UUID uuid;
++        try
++        {
++            // BungeeCord writes the UUID without dashes, but accept either form.
++            uuid = ( rawUuid.length() == 32 ) ? Util.getUUID( rawUuid ) : UUID.fromString( rawUuid );
++        } catch ( IllegalArgumentException | IndexOutOfBoundsException ex )
++        {
++            return;
++        }
++
++        Property[] parsed = new Property[0];
++        if ( !properties.isEmpty() )
++        {
++            try
++            {
++                parsed = LoginResult.GSON.fromJson( properties, Property[].class );
++            } catch ( JsonSyntaxException ex )
++            {
++                return;
++            }
++            if ( parsed == null )
++            {
++                return;
++            }
++        }
++
++        this.forwarded = true;
++        this.forwardedUniqueId = uuid;
++        this.forwardedAddress = address;
++        this.forwardedProperties = parsed;
++
++        bungee.getLogger().log( Level.FINE, "{0} connected with identity forwarded by an upstream proxy", this );
++    }
++
+     @Override
+     public boolean shouldHandle(PacketWrapper packet) throws Exception
+     {
+@@ -364,6 +446,10 @@ public class InitialHandler extends PacketHandler implements PendingConnection
+             extraDataInHandshake = "\0" + split[1];
+         }
+ 
++        // A proxy in front of us may already have resolved the player's identity and appended
++        // it. Only look for that if the operator asked for it.
++        readForwardedData();
++
+         // Starting with 26.4, the client may append connection properties to the host (host?key=value&...).
+         // They are not part of the virtual host, so we take them out and add them back afterwards for the server.
+         String hostProperties = "";
+@@ -498,7 +584,10 @@ public class InitialHandler extends PacketHandler implements PendingConnection
+                     disconnect( ( reason != null ) ? reason : TextComponent.fromLegacy( bungee.getTranslation( "kick_message" ) ) );
+                     return;
+                 }
+-                if ( onlineMode )
++                // A proxy in front of us already authenticated the player, so re-authenticating would
++                // fail. This only happens when chained_proxy_support is on AND the tail
++                // parsed as forwarded identity - anything else still goes through Mojang.
++                if ( InitialHandler.this.onlineMode && !InitialHandler.this.forwarded )
+                 {
+                     thisState = State.ENCRYPT;
+                     if ( getVersion() >= ProtocolConstants.MINECRAFT_26_4 )
+@@ -517,8 +606,14 @@ public class InitialHandler extends PacketHandler implements PendingConnection
+                     }
+                 } else
+                 {
+-                    thisState = State.FINISHING;
+-                    finish();
++                    if ( InitialHandler.this.forwarded )
++                    {
++                        InitialHandler.this.uniqueId = InitialHandler.this.forwardedUniqueId;
++                        InitialHandler.this.loginProfile = new LoginResult( InitialHandler.this.forwardedUniqueId.toString().replace( "-", "" ), InitialHandler.this.name, InitialHandler.this.forwardedProperties );
++                    }
++
++                    InitialHandler.this.thisState = State.FINISHING;
++                    InitialHandler.this.finish();
+                 }
+             }
+         };
+-- 
+2.45.1.windows.1
+

@@ -1,0 +1,29 @@
+# BungeeCord hentes og patches appliceres af scripts/build.sh.
+# work/ er disposable - den skal aldrig commit's.
+work/
+
+# Byggeoutput
+target/
+*.class
+
+# Testkørsel-artifakter
+test/.run/
+test/.chain/
+test/.guard/
+
+# Værktøjer (downloades af scripts/)
+tools/
+
+# Den lokale BungeeCord-klon (kun relevant hvis du arbejder direkte i den)
+BungeeCord/
+
+# IDE
+.idea/
+*.iml
+.vscode/
+nb-configuration.xml
+nbproject/
+# Runtime artifacts
+proxy.log*
+/config.yml
+/multicord.yml
