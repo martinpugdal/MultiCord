@@ -29,6 +29,10 @@ P_DOWNSTREAM=25578
 P_UPSTREAM=25577
 VERSION=765
 USERNAME=TestPlayer
+# Spilleren forbinder til A fra 127.0.0.2, så A ser spilleren på en anden adresse
+# end den, B ser A på (127.0.0.1). Kun sådan kan testen se, om B videresender
+# spillerens adresse eller A's.
+PLAYER_HOST=127.0.0.2
 
 if [ ! -f "$JAR" ]; then
     echo "Fejl: proxy-jar ikke fundet. Koer foerst ./scripts/build.sh"
@@ -116,9 +120,12 @@ servers:
     restricted: false
 EOF
 # MultiCord's own settings live in multicord.yml, not config.yml.
+# B stoler kun på A, som forbinder fra 127.0.0.1.
 cat > "$RUN/downstream/multicord.yml" <<EOF
 chained_proxy:
   support: true
+  trusted_proxies:
+    - 127.0.0.1
 EOF
 ( cd "$RUN/downstream" && exec java -jar "$JAR" > "$RUN/downstream.log" 2>&1 & echo $! > "$RUN/downstream.pid" )
 wait_for_port "$P_DOWNSTREAM" "$RUN/downstream.log" "B (downstream)" || exit 1
@@ -145,7 +152,7 @@ wait_for_port "$P_UPSTREAM" "$RUN/upstream.log" "A (upstream)" || exit 1
 # --- kør
 echo ""
 echo "==> Probe forbinder til A ($P_UPSTREAM) som '$USERNAME'"
-java -cp "$RUN:$CP" ChainedProxyProbe 127.0.0.1 "$P_UPSTREAM" "$VERSION" "$USERNAME" plain 10 \
+java -Dprobe.bind="$PLAYER_HOST" -cp "$RUN:$CP" ChainedProxyProbe 127.0.0.1 "$P_UPSTREAM" "$VERSION" "$USERNAME" plain 10 \
     2>&1 | tee "$RUN/probe.out" | sed 's/^/   /'
 
 sleep 2
@@ -187,6 +194,20 @@ if [ "$RECEIVED_UUID" = "$EXPECTED" ]; then
     echo "  [OK] Identiteten overlevede hele kæden"
 else
     echo "  [FEJL] UUID stemmer ikke"
+    OK=0
+fi
+
+# Den adresse A så spilleren på, fra A's "[/ip:port] <-> InitialHandler has connected".
+PLAYER_IP=$(sed -n 's|.*\[/\([0-9.]*\):[0-9]*\] <-> InitialHandler has connected.*|\1|p' "$RUN/upstream.log" | head -1)
+# Adressen i B's ip_forward til backend: feltet foer UUID'et.
+RECEIVED_IP=$(echo "$RECEIVED_HOST" | awk -F'<NUL>' '{ print $(NF-1) }')
+echo "  IP set af A       : ${PLAYER_IP:-?}"
+echo "  IP modtaget       : $RECEIVED_IP"
+
+if [ -n "$PLAYER_IP" ] && [ "$RECEIVED_IP" = "$PLAYER_IP" ]; then
+    echo "  [OK] Spillerens adresse kom helt frem, ikke A's"
+else
+    echo "  [FEJL] Backend fik ikke den adresse A saa spilleren paa"
     OK=0
 fi
 

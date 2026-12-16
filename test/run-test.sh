@@ -62,7 +62,7 @@ fi
 
 # ---- hjælpefunktioner ------------------------------------------------------
 
-write_config() { # $1 = chained_proxy.support (true|false)
+write_config() { # $1 = chained_proxy.support (true|false), $2 = trusted_proxies (YAML-liste)
     cat > "$RUN/config.yml" <<EOF
 online_mode: true
 ip_forward: true
@@ -83,6 +83,7 @@ EOF
 chained_proxy:
   support: $1
   support_downstream: false
+  trusted_proxies: $2
 EOF
 }
 
@@ -127,13 +128,14 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# $1 = label, $2 = chained_proxy_support, $3 = probe mode, $4 = forventet exit
+# $1 = label, $2 = chained_proxy_support, $3 = probe mode, $4 = forventet exit,
+# $5 = trusted_proxies (standard: probens egen adresse, 127.0.0.1)
 scenario() {
-    local label="$1" flag="$2" mode="$3" expected="$4"
+    local label="$1" flag="$2" mode="$3" expected="$4" trusted="${5:-[127.0.0.1]}"
 
-    printf '\n%s\n' "--- $label (chained_proxy_support=$flag, mode=$mode)"
+    printf '\n%s\n' "--- $label (chained_proxy_support=$flag, mode=$mode, trusted=$trusted)"
 
-    write_config "$flag"
+    write_config "$flag" "$trusted"
 
     if ! start_proxy; then
         echo "  KUNNE IKKE STARTE PROXYEN:"
@@ -172,6 +174,11 @@ scenario "Ugyldig tail, chaining ON"              true  garbage 3 && PASS=$((PAS
 scenario "Forge FML-token, chaining ON"           true  fml     3 && PASS=$((PASS+1)) || FAIL=$((FAIL+1))
 scenario "Gyldig data, chaining OFF"              false valid   3 && PASS=$((PASS+1)) || FAIL=$((FAIL+1))
 scenario "Ingen tail"                             true  plain   3 && PASS=$((PASS+1)) || FAIL=$((FAIL+1))
+# Gyldig data fra en adresse der ikke står i trusted_proxies må aldrig springe Mojang over:
+# ellers kunne enhver der når proxyen direkte logge ind som hvem som helst.
+scenario "Gyldig data, ukendt afsender"           true  valid   3 '[203.0.113.10]' && PASS=$((PASS+1)) || FAIL=$((FAIL+1))
+scenario "Gyldig data, tom trusted_proxies"       true  valid   3 '[]'             && PASS=$((PASS+1)) || FAIL=$((FAIL+1))
+scenario "Gyldig data, betroet via vaertsnavn"    true  valid   0 '[localhost]'    && PASS=$((PASS+1)) || FAIL=$((FAIL+1))
 
 echo ""
 echo "=============================================="

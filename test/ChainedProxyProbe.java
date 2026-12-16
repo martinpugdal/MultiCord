@@ -86,6 +86,13 @@ public final class ChainedProxyProbe
             System.out.println( "offline-uuid=" + offline.toString().replace( "-", "" ) );
             System.out.flush();
 
+            // -Dprobe.bind=<ip> lets a chain test give the player an address of its own, distinct
+            // from the one the proxies use between them.
+            String bind = System.getProperty( "probe.bind" );
+            if ( bind != null && !bind.isEmpty() )
+            {
+                socket.bind( new InetSocketAddress( bind, 0 ) );
+            }
             socket.connect( new InetSocketAddress( host, port ), 5000 );
             socket.setSoTimeout( hold > 0 ? 30000 : 5000 );
 

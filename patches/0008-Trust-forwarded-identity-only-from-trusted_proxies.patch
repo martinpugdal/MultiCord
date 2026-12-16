@@ -1,0 +1,647 @@
+From 6c64f3780ace177160fd833581842ce0d159ffeb Mon Sep 17 00:00:00 2001
+From: MultiCord <dev@multicord.local>
+Date: Wed, 16 Dec 2026 16:46:51 +0000
+Subject: [PATCH 8/8] Trust forwarded identity only from trusted_proxies
+
+A forwarded handshake tail skips Mojang authentication, yet it was believed
+from any connection as long as chained_proxy.support was on. Anyone who could
+reach the proxy directly could log in as anyone.
+
+chained_proxy.trusted_proxies in multicord.yml now names the proxies whose
+tail is accepted: exact IPs, CIDR blocks or hostnames. Hostnames are resolved
+at startup and every minute off the connection path, so a provider can move
+its front proxy through DNS; a failed lookup keeps the last addresses. Every
+other connection, including a player joining directly, authenticates
+normally. With the list empty by default, chained_proxy.support can now
+default to on.
+
+Once a tail is trusted, the connection takes the forwarded address as its
+remote address. Plugins, bans and this proxy's own ip_forward to the next hop
+then see the player instead of the proxy in front, so an address rewritten on
+the first hop reaches the backend. Trusted proxies also bypass the
+per-address connection throttle, which would otherwise count every player
+behind them as one address.
+---
+ bootstrap/pom.xml                             |   2 +-
+ .../net/md_5/bungee/log/LogDispatcher.java    |   2 +-
+ .../multicord/MultiCordConfig.java            |  18 +-
+ .../multicord/TrustedProxies.java             | 171 ++++++++++++++++++
+ multicord/src/main/resources/multicord.yml    |  33 +++-
+ .../multicord/TrustedProxiesTest.java         |  71 ++++++++
+ proxy/pom.xml                                 |   2 +-
+ .../main/java/net/md_5/bungee/BungeeCord.java |   4 +-
+ .../net/md_5/bungee/BungeeCordLauncher.java   |   2 +-
+ .../md_5/bungee/command/CommandBungee.java    |   2 +-
+ .../md_5/bungee/command/CommandReload.java    |   4 +-
+ .../net/md_5/bungee/conf/Configuration.java   |  10 +
+ .../java/net/md_5/bungee/conf/YamlConfig.java |   4 +-
+ .../bungee/connection/InitialHandler.java     |  21 +++
+ .../net/md_5/bungee/netty/PipelineUtils.java  |   5 +-
+ 15 files changed, 326 insertions(+), 25 deletions(-)
+ create mode 100644 multicord/src/main/java/dk/martinpugdal/multicord/TrustedProxies.java
+ create mode 100644 multicord/src/test/java/dk/martinpugdal/multicord/TrustedProxiesTest.java
+
+diff --git a/bootstrap/pom.xml b/bootstrap/pom.xml
+index a9e58eaa..26ee3c46 100644
+--- a/bootstrap/pom.xml
++++ b/bootstrap/pom.xml
+@@ -124,7 +124,7 @@
+                             <descriptors>
+                                 <descriptor>${project.basedir}/src/assembly/bootstrap.xml</descriptor>
+                             </descriptors>
+-                            <finalName>BungeeCord</finalName>
++                            <finalName>MultiCord-${project.version}</finalName>
+                             <appendAssemblyId>false</appendAssemblyId>
+                         </configuration>
+                     </execution>
+diff --git a/log/src/main/java/net/md_5/bungee/log/LogDispatcher.java b/log/src/main/java/net/md_5/bungee/log/LogDispatcher.java
+index f1ccd4f6..15a960d8 100644
+--- a/log/src/main/java/net/md_5/bungee/log/LogDispatcher.java
++++ b/log/src/main/java/net/md_5/bungee/log/LogDispatcher.java
+@@ -12,7 +12,7 @@ public class LogDispatcher extends Thread
+ 
+     public LogDispatcher(BungeeLogger logger)
+     {
+-        super( "BungeeCord Logger Thread" );
++        super( "MultiCord Logger Thread" );
+         this.logger = logger;
+     }
+ 
+diff --git a/multicord/src/main/java/dk/martinpugdal/multicord/MultiCordConfig.java b/multicord/src/main/java/dk/martinpugdal/multicord/MultiCordConfig.java
+index a3436e2a..05a5d6f0 100644
+--- a/multicord/src/main/java/dk/martinpugdal/multicord/MultiCordConfig.java
++++ b/multicord/src/main/java/dk/martinpugdal/multicord/MultiCordConfig.java
+@@ -7,6 +7,7 @@ import java.io.InputStream;
+ import java.nio.file.Files;
+ import java.util.ArrayList;
+ import java.util.LinkedHashMap;
++import java.util.List;
+ import java.util.Map;
+ import java.util.logging.Level;
+ import java.util.logging.Logger;
+@@ -33,21 +34,23 @@ public class MultiCordConfig
+ 
+     private final boolean chainedProxySupport;
+     private final boolean chainedProxySupportDownstream;
++    private final List<String> trustedProxies;
+     private final int handshakeMaxLength;
+ 
+     private final GuardConfig antiBot;
+ 
+     private MultiCordConfig(Configuration config)
+     {
+-        this.chainedProxySupport = config.getBoolean( "chained_proxy.support", false );
++        this.chainedProxySupport = config.getBoolean( "chained_proxy.support", true );
+         this.chainedProxySupportDownstream = config.getBoolean( "chained_proxy.support_downstream", false );
++        this.trustedProxies = new ArrayList<>( config.getStringList( "chained_proxy.trusted_proxies" ) );
+ 
+         // Every chained proxy hop appends to the handshake host field, and Forge appends a mod
+         // list on top of that, so the vanilla 255 character limit truncates the handshake once this
+         // proxy is not the first hop. Default higher when chaining is on, but an explicit
+         // handshake_max_length always wins.
+         this.handshakeMaxLength = config.getInt( "chained_proxy.handshake_max_length",
+-                chainedProxySupport ? 2048 : 255 );
++                ( chainedProxySupport && !trustedProxies.isEmpty() ) ? 2048 : 255 );
+ 
+         this.antiBot = new GuardConfig( config );
+     }
+@@ -146,8 +149,9 @@ public class MultiCordConfig
+     private static Map<String, Object> defaults()
+     {
+         Map<String, Object> defaults = new LinkedHashMap<>();
+-        defaults.put( "chained_proxy.support", false );
++        defaults.put( "chained_proxy.support", true );
+         defaults.put( "chained_proxy.support_downstream", false );
++        defaults.put( "chained_proxy.trusted_proxies", new ArrayList<String>() );
+         defaults.put( "chained_proxy.handshake_max_length", 255 );
+         defaults.put( "antibot.enabled", false );
+         defaults.put( "antibot.verdict.refuse_at", 25.0D );
+@@ -175,6 +179,14 @@ public class MultiCordConfig
+         return chainedProxySupport;
+     }
+ 
++    /**
++     * @return the IPs, CIDR blocks and hostnames whose forwarded identity is accepted
++     */
++    public List<String> getTrustedProxies()
++    {
++        return trustedProxies;
++    }
++
+     /**
+      * @return true if this proxy fronts another one that may replay a login packet
+      */
+diff --git a/multicord/src/main/java/dk/martinpugdal/multicord/TrustedProxies.java b/multicord/src/main/java/dk/martinpugdal/multicord/TrustedProxies.java
+new file mode 100644
+index 00000000..683bb8a1
+--- /dev/null
++++ b/multicord/src/main/java/dk/martinpugdal/multicord/TrustedProxies.java
+@@ -0,0 +1,171 @@
++package dk.martinpugdal.multicord;
++
++import dk.martinpugdal.multicord.guard.AddressMatcher;
++import java.net.InetAddress;
++import java.net.InetSocketAddress;
++import java.net.SocketAddress;
++import java.net.UnknownHostException;
++import java.util.ArrayList;
++import java.util.Collection;
++import java.util.Collections;
++import java.util.HashSet;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.concurrent.Executors;
++import java.util.concurrent.ScheduledExecutorService;
++import java.util.concurrent.TimeUnit;
++import java.util.logging.Level;
++import java.util.logging.Logger;
++
++/**
++ * The proxies whose forwarded player identity this proxy accepts ({@code chained_proxy.trusted_proxies}).
++ * <p>
++ * A forwarded identity skips Mojang authentication, so it may only be believed when the connection
++ * itself comes from a proxy the operator named. Everything else, including a player who joins this
++ * proxy directly, is authenticated normally.
++ * <p>
++ * Entries are exact IPs, CIDR blocks or hostnames. Hostnames are resolved here, off the connection
++ * path, at startup and then every {@link #REFRESH_SECONDS} seconds, so that a hosting provider can
++ * move its front proxy by changing DNS. {@link #isTrusted(SocketAddress)} never does a lookup.
++ */
++public class TrustedProxies implements AutoCloseable
++{
++
++    public static final long REFRESH_SECONDS = 60;
++
++    private final AddressMatcher literals;
++    private final List<String> hostnames = new ArrayList<>();
++    private final Logger logger;
++
++    /**
++     * The addresses each hostname resolved to last time. A failed lookup keeps the previous
++     * addresses, so a DNS hiccup does not log every chained player out of the trust list.
++     */
++    private final Map<String, Set<InetAddress>> resolved = new LinkedHashMap<>();
++    private volatile Set<InetAddress> resolvedAddresses = Collections.emptySet();
++
++    private ScheduledExecutorService refresher;
++
++    public TrustedProxies(Collection<String> entries, Logger logger)
++    {
++        this.logger = logger;
++
++        List<String> addressEntries = new ArrayList<>();
++        if ( entries != null )
++        {
++            for ( String entry : entries )
++            {
++                String text = ( entry == null ) ? "" : entry.trim();
++                if ( text.isEmpty() )
++                {
++                    continue;
++                }
++
++                if ( text.indexOf( '/' ) != -1 || AddressMatcher.literal( text ) != null )
++                {
++                    addressEntries.add( text );
++                } else
++                {
++                    hostnames.add( text.toLowerCase( java.util.Locale.ROOT ) );
++                }
++            }
++        }
++
++        this.literals = new AddressMatcher( addressEntries );
++    }
++
++    /**
++     * Resolves the hostnames now, then keeps doing so in the background.
++     */
++    public void start()
++    {
++        if ( hostnames.isEmpty() )
++        {
++            return;
++        }
++
++        refresh();
++        refresher = Executors.newSingleThreadScheduledExecutor( r ->
++        {
++            Thread thread = new Thread( r, "MultiCord trusted proxy resolver" );
++            thread.setDaemon( true );
++            return thread;
++        } );
++        refresher.scheduleWithFixedDelay( this::refresh, REFRESH_SECONDS, REFRESH_SECONDS, TimeUnit.SECONDS );
++    }
++
++    /**
++     * Looks every hostname up again.
++     */
++    public synchronized void refresh()
++    {
++        for ( String hostname : hostnames )
++        {
++            try
++            {
++                Set<InetAddress> addresses = new HashSet<>();
++                Collections.addAll( addresses, InetAddress.getAllByName( hostname ) );
++                Set<InetAddress> previous = resolved.put( hostname, addresses );
++                if ( !addresses.equals( previous ) )
++                {
++                    logger.log( Level.INFO, "Trusted proxy {0} resolves to {1}", new Object[]
++                    {
++                        hostname, addresses
++                    } );
++                }
++            } catch ( UnknownHostException ex )
++            {
++                logger.log( Level.WARNING, "Could not resolve trusted proxy {0}; keeping {1}", new Object[]
++                {
++                    hostname, resolved.getOrDefault( hostname, Collections.emptySet() )
++                } );
++            }
++        }
++
++        Set<InetAddress> all = new HashSet<>();
++        for ( Set<InetAddress> addresses : resolved.values() )
++        {
++            all.addAll( addresses );
++        }
++        resolvedAddresses = Collections.unmodifiableSet( all );
++    }
++
++    /**
++     * @param address where a connection comes from
++     * @return true if that is one of the trusted proxies
++     */
++    public boolean isTrusted(SocketAddress address)
++    {
++        if ( !( address instanceof InetSocketAddress ) )
++        {
++            return false;
++        }
++
++        InetAddress inet = ( (InetSocketAddress) address ).getAddress();
++        if ( inet == null )
++        {
++            return false;
++        }
++
++        return resolvedAddresses.contains( inet ) || literals.matches( inet.getHostAddress() );
++    }
++
++    /**
++     * @return true if no proxy is trusted, so forwarded identity is never accepted
++     */
++    public boolean isEmpty()
++    {
++        return literals.isEmpty() && hostnames.isEmpty();
++    }
++
++    @Override
++    public void close()
++    {
++        if ( refresher != null )
++        {
++            refresher.shutdownNow();
++        }
++    }
++}
+diff --git a/multicord/src/main/resources/multicord.yml b/multicord/src/main/resources/multicord.yml
+index e6b45d38..3fa2787f 100644
+--- a/multicord/src/main/resources/multicord.yml
++++ b/multicord/src/main/resources/multicord.yml
+@@ -12,26 +12,39 @@
+ # falder tilbage til kodedefaults.
+ 
+ chained_proxy:
+-  # Står denne proxy bag en anden BungeeCord/Velocity, der videresender
+-  # spillerens identitet i handshaket?
++  # Må denne proxy stå bag en anden BungeeCord/MultiCord, der videresender
++  # spillerens identitet (IP og UUID) i handshaket?
+   #
+-  # BungeeCord gør det automatisk via ip_forward på den forreste proxy. Uden
+-  # denne slået til tolkes en sådan hale som almindeligt FML/Forge-token og
+-  # ignoreres, og spilleren autentificerer mod den forkerste proxy i stedet.
+-  support: false
++  # Det er slået til som standard, men har ingen virkning før der står mindst
++  # én proxy i trusted_proxies. Kun en forbindelse fra en af dem får sin
++  # videresendte identitet godtaget og springer Mojang-login over. Alle andre,
++  # også spillere der joiner denne proxy direkte, logger ind normalt.
++  support: true
++
++  # De proxyer der står foran denne, og hvis videresendte identitet godtages.
++  # Præcise IP'er, CIDR-blokke eller værtsnavne. Værtsnavne slås op ved start
++  # og derefter hvert minut, så udbyderen kan flytte sin proxy via DNS.
++  #
++  # Skriv KUN proxyer du stoler på her: en betroet proxy kan logge ind som
++  # hvilken som helst spiller.
++  #
++  #   trusted_proxies:
++  #     - proxy.eksempel.dk
++  #     - 203.0.113.10
++  #     - 10.0.0.0/24
++  trusted_proxies: []
+ 
+   # Står DENNE proxy foran en anden? Så må den forventede login-pakke modtages
+   # to gange, fordi den forreste proxy videresender spillerens eget login.
+-  # Bemærk at den forreste proxy KUN må have denne slået til når den har
+-  # chained_proxy.support slået til.
++  # Slå den kun til på en proxy, der selv står foran en anden.
+   support_downstream: false
+ 
+   # Tegn tilladt i handshakets host-felt.
+   #
+   # Hvert kædet hop hænger sig på feltet, og Forge lægger en mod-liste oveni,
+   # så vanilla's 255 tegn afkorter handshaket, når denne proxy ikke er første
+-  # hop. Standard hæves automatisk når support er slået til; en eksplicit
+-  # værdi vinder altid.
++  # hop. Standard hæves automatisk til 2048, når support er slået til og
++  # trusted_proxies ikke er tom; en eksplicit værdi vinder altid.
+   handshake_max_length: 255
+ 
+ antibot:
+diff --git a/multicord/src/test/java/dk/martinpugdal/multicord/TrustedProxiesTest.java b/multicord/src/test/java/dk/martinpugdal/multicord/TrustedProxiesTest.java
+new file mode 100644
+index 00000000..118fdf07
+--- /dev/null
++++ b/multicord/src/test/java/dk/martinpugdal/multicord/TrustedProxiesTest.java
+@@ -0,0 +1,71 @@
++package dk.martinpugdal.multicord;
++
++import static org.junit.jupiter.api.Assertions.*;
++import java.net.InetSocketAddress;
++import java.util.Arrays;
++import java.util.Collections;
++import java.util.logging.Logger;
++import org.junit.jupiter.api.Test;
++
++public class TrustedProxiesTest
++{
++
++    private static final Logger LOGGER = Logger.getLogger( "test" );
++
++    private static InetSocketAddress at(String ip)
++    {
++        return new InetSocketAddress( ip, 25565 );
++    }
++
++    @Test
++    public void emptyTrustsNobody()
++    {
++        TrustedProxies trusted = new TrustedProxies( Collections.emptyList(), LOGGER );
++        assertTrue( trusted.isEmpty() );
++        assertFalse( trusted.isTrusted( at( "127.0.0.1" ) ) );
++    }
++
++    @Test
++    public void exactAndCidr()
++    {
++        TrustedProxies trusted = new TrustedProxies( Arrays.asList( "203.0.113.10", "10.0.0.0/24", " " ), LOGGER );
++        assertTrue( trusted.isTrusted( at( "203.0.113.10" ) ) );
++        assertTrue( trusted.isTrusted( at( "10.0.0.77" ) ) );
++        assertFalse( trusted.isTrusted( at( "10.0.1.1" ) ) );
++        assertFalse( trusted.isTrusted( at( "203.0.113.11" ) ) );
++        assertFalse( trusted.isTrusted( null ) );
++    }
++
++    @Test
++    public void hostnameIsResolvedOnStartNotOnCheck()
++    {
++        TrustedProxies trusted = new TrustedProxies( Collections.singletonList( "localhost" ), LOGGER );
++        assertFalse( trusted.isEmpty() );
++        // Not resolved yet: a check must never do the lookup itself.
++        assertFalse( trusted.isTrusted( at( "127.0.0.1" ) ) );
++
++        trusted.start();
++        try
++        {
++            assertTrue( trusted.isTrusted( at( "127.0.0.1" ) ) );
++            assertFalse( trusted.isTrusted( at( "203.0.113.10" ) ) );
++        } finally
++        {
++            trusted.close();
++        }
++    }
++
++    @Test
++    public void unresolvableHostnameTrustsNothing()
++    {
++        TrustedProxies trusted = new TrustedProxies( Collections.singletonList( "no-such-host.invalid" ), LOGGER );
++        trusted.start();
++        try
++        {
++            assertFalse( trusted.isTrusted( at( "127.0.0.1" ) ) );
++        } finally
++        {
++            trusted.close();
++        }
++    }
++}
+diff --git a/proxy/pom.xml b/proxy/pom.xml
+index d7270142..c42e89e0 100644
+--- a/proxy/pom.xml
++++ b/proxy/pom.xml
+@@ -15,7 +15,7 @@
+     <version>26.1-R0.1-SNAPSHOT</version>
+     <packaging>jar</packaging>
+ 
+-    <name>BungeeCord-Proxy</name>
++    <name>MultiCord-Proxy</name>
+     <description>Proxy component of the Elastic Portal Suite</description>
+ 
+     <properties>
+diff --git a/proxy/src/main/java/net/md_5/bungee/BungeeCord.java b/proxy/src/main/java/net/md_5/bungee/BungeeCord.java
+index 314a11de..31e1155b 100644
+--- a/proxy/src/main/java/net/md_5/bungee/BungeeCord.java
++++ b/proxy/src/main/java/net/md_5/bungee/BungeeCord.java
+@@ -192,7 +192,7 @@ public class BungeeCord extends ProxyServer
+     public BungeeCord() throws IOException
+     {
+         // Java uses ! to indicate a resource inside of a jar/zip/other container. Running Bungee from within a directory that has a ! will cause this to muck up.
+-        Preconditions.checkState( new File( "." ).getAbsolutePath().indexOf( '!' ) == -1, "Cannot use BungeeCord in directory with ! in path." );
++        Preconditions.checkState( new File( "." ).getAbsolutePath().indexOf( '!' ) == -1, "Cannot use MultiCord in directory with ! in path." );
+ 
+         reloadMessages();
+ 
+@@ -569,7 +569,7 @@ public class BungeeCord extends ProxyServer
+     @Override
+     public String getName()
+     {
+-        return "BungeeCord";
++        return "MultiCord";
+     }
+ 
+     @Override
+diff --git a/proxy/src/main/java/net/md_5/bungee/BungeeCordLauncher.java b/proxy/src/main/java/net/md_5/bungee/BungeeCordLauncher.java
+index 6fbfc9d4..99a11b83 100644
+--- a/proxy/src/main/java/net/md_5/bungee/BungeeCordLauncher.java
++++ b/proxy/src/main/java/net/md_5/bungee/BungeeCordLauncher.java
+@@ -65,7 +65,7 @@ public class BungeeCordLauncher
+ 
+         BungeeCord bungee = new BungeeCord();
+         ProxyServer.setInstance( bungee );
+-        bungee.getLogger().info( "Enabled BungeeCord version " + bungee.getVersion() );
++        bungee.getLogger().info( "Enabled MultiCord version " + bungee.getVersion() );
+         bungee.start();
+ 
+         if ( !options.has( "noconsole" ) )
+diff --git a/proxy/src/main/java/net/md_5/bungee/command/CommandBungee.java b/proxy/src/main/java/net/md_5/bungee/command/CommandBungee.java
+index 13de9597..1c61fe23 100644
+--- a/proxy/src/main/java/net/md_5/bungee/command/CommandBungee.java
++++ b/proxy/src/main/java/net/md_5/bungee/command/CommandBungee.java
+@@ -16,6 +16,6 @@ public class CommandBungee extends Command
+     @Override
+     public void execute(CommandSender sender, String[] args)
+     {
+-        sender.sendMessage( ChatColor.BLUE + "This server is running BungeeCord version " + ProxyServer.getInstance().getVersion() + " by md_5." );
++        sender.sendMessage( ChatColor.BLUE + "This server is running MultiCord version " + ProxyServer.getInstance().getVersion() + " by md_5." );
+     }
+ }
+diff --git a/proxy/src/main/java/net/md_5/bungee/command/CommandReload.java b/proxy/src/main/java/net/md_5/bungee/command/CommandReload.java
+index efe048c9..48f6786f 100644
+--- a/proxy/src/main/java/net/md_5/bungee/command/CommandReload.java
++++ b/proxy/src/main/java/net/md_5/bungee/command/CommandReload.java
+@@ -23,7 +23,7 @@ public class CommandReload extends Command
+         BungeeCord.getInstance().startListeners();
+         BungeeCord.getInstance().getPluginManager().callEvent( new ProxyReloadEvent( sender ) );
+ 
+-        sender.sendMessage( ChatColor.BOLD.toString() + ChatColor.RED.toString() + "BungeeCord has been reloaded."
+-                + " This is NOT advisable and you will not be supported with any issues that arise! Please restart BungeeCord ASAP." );
++        sender.sendMessage( ChatColor.BOLD.toString() + ChatColor.RED.toString() + "MultiCord has been reloaded."
++                + " This is NOT advisable and you will not be supported with any issues that arise! Please restart MultiCord ASAP." );
+     }
+ }
+diff --git a/proxy/src/main/java/net/md_5/bungee/conf/Configuration.java b/proxy/src/main/java/net/md_5/bungee/conf/Configuration.java
+index 4aeec7ab..92929306 100644
+--- a/proxy/src/main/java/net/md_5/bungee/conf/Configuration.java
++++ b/proxy/src/main/java/net/md_5/bungee/conf/Configuration.java
+@@ -2,6 +2,7 @@ package net.md_5.bungee.conf;
+ 
+ import com.google.common.base.Preconditions;
+ import dk.martinpugdal.multicord.MultiCordConfig;
++import dk.martinpugdal.multicord.TrustedProxies;
+ import java.io.File;
+ import java.io.IOException;
+ import java.util.Arrays;
+@@ -74,6 +75,10 @@ public class Configuration implements ProxyConfig
+     private int maxPacketDataPerSecond = 1 << 25;
+     private boolean chainedProxySupport;
+     private boolean chainedProxySupportDownstream;
++    /**
++     * Proxies whose forwarded player identity is accepted. Empty until {@link #load()} runs.
++     */
++    private TrustedProxies trustedProxies = new TrustedProxies( null, null );
+     private int handshakeMaxLength = 255;
+ 
+     public void load()
+@@ -118,6 +123,11 @@ public class Configuration implements ProxyConfig
+         MultiCordConfig multiCord = MultiCordConfig.load( new File( MultiCordConfig.FILE_NAME ), ProxyServer.getInstance().getLogger() );
+         chainedProxySupport = multiCord.isChainedProxySupport();
+         chainedProxySupportDownstream = multiCord.isChainedProxySupportDownstream();
++        TrustedProxies newTrustedProxies = new TrustedProxies( multiCord.getTrustedProxies(), ProxyServer.getInstance().getLogger() );
++        newTrustedProxies.start();
++        TrustedProxies oldTrustedProxies = trustedProxies;
++        trustedProxies = newTrustedProxies;
++        oldTrustedProxies.close();
+         handshakeMaxLength = multiCord.getHandshakeMaxLength();
+         Handshake.setMaxHostLength( handshakeMaxLength );
+ 
+diff --git a/proxy/src/main/java/net/md_5/bungee/conf/YamlConfig.java b/proxy/src/main/java/net/md_5/bungee/conf/YamlConfig.java
+index 65d782f7..a656d21e 100644
+--- a/proxy/src/main/java/net/md_5/bungee/conf/YamlConfig.java
++++ b/proxy/src/main/java/net/md_5/bungee/conf/YamlConfig.java
+@@ -217,7 +217,7 @@ public class YamlConfig implements ConfigurationAdapter
+             Map<String, Object> val = entry.getValue();
+             String name = entry.getKey();
+             String addr = get( "address", "localhost:25565", val );
+-            String motd = ChatColor.translateAlternateColorCodes( '&', get( "motd", "&1Just another BungeeCord - Forced Host", val ) );
++            String motd = ChatColor.translateAlternateColorCodes( '&', get( "motd", "&1Just another MultiCord - Forced Host", val ) );
+             boolean restricted = get( "restricted", false, val );
+             SocketAddress address = Util.getAddr( addr );
+             ServerInfo info = ProxyServer.getInstance().constructServerInfo( name, address, motd, restricted );
+@@ -242,7 +242,7 @@ public class YamlConfig implements ConfigurationAdapter
+ 
+         for ( Map<String, Object> val : base )
+         {
+-            String motd = get( "motd", "&1Another Bungee server", val );
++            String motd = get( "motd", "&1Another MultiCord server", val );
+             motd = ChatColor.translateAlternateColorCodes( '&', motd );
+ 
+             int maxPlayers = get( "max_players", 1, val );
+diff --git a/proxy/src/main/java/net/md_5/bungee/connection/InitialHandler.java b/proxy/src/main/java/net/md_5/bungee/connection/InitialHandler.java
+index b24d98c2..022d5dae 100644
+--- a/proxy/src/main/java/net/md_5/bungee/connection/InitialHandler.java
++++ b/proxy/src/main/java/net/md_5/bungee/connection/InitialHandler.java
+@@ -3,11 +3,13 @@ package net.md_5.bungee.connection;
+ import com.google.common.base.Preconditions;
+ import com.google.gson.Gson;
+ import com.google.gson.JsonSyntaxException;
++import dk.martinpugdal.multicord.guard.AddressMatcher;
+ import dk.martinpugdal.multicord.guard.AddressRegistry;
+ import dk.martinpugdal.multicord.guard.Guard;
+ import dk.martinpugdal.multicord.guard.Verdict;
+ import io.netty.buffer.Unpooled;
+ import java.math.BigInteger;
++import java.net.InetAddress;
+ import java.net.InetSocketAddress;
+ import java.net.SocketAddress;
+ import java.net.URLEncoder;
+@@ -237,6 +239,13 @@ public class InitialHandler extends PacketHandler implements PendingConnection
+             return;
+         }
+ 
++        // A forwarded identity skips Mojang, so only a proxy the operator named may send one.
++        // Anyone else, including a player joining us directly, is authenticated normally.
++        if ( !bungee.config.getTrustedProxies().isTrusted( ch.getRemoteAddress() ) )
++        {
++            return;
++        }
++
+         String[] split = data.split( "\0", -1 );
+ 
+         // Need at least address and uuid; the trailing segment carries the profile properties.
+@@ -295,11 +304,23 @@ public class InitialHandler extends PacketHandler implements PendingConnection
+             }
+         }
+ 
++        // Never resolve: the forwarded address must be a literal, or the tail is not ours to trust.
++        InetAddress forwardedInet = AddressMatcher.literal( address );
++        if ( forwardedInet == null )
++        {
++            return;
++        }
++
+         this.forwarded = true;
+         this.forwardedUniqueId = uuid;
+         this.forwardedAddress = address;
+         this.forwardedProperties = parsed;
+ 
++        // From here on the player is who the trusted proxy says, at the address it says. Plugins,
++        // bans and our own ip_forward to the next hop then see the player, not the proxy in front.
++        int port = ( ch.getRemoteAddress() instanceof InetSocketAddress ) ? ( (InetSocketAddress) ch.getRemoteAddress() ).getPort() : 0;
++        ch.setRemoteAddress( new InetSocketAddress( forwardedInet, port ) );
++
+         bungee.getLogger().log( Level.FINE, "{0} connected with identity forwarded by an upstream proxy", this );
+     }
+ 
+diff --git a/proxy/src/main/java/net/md_5/bungee/netty/PipelineUtils.java b/proxy/src/main/java/net/md_5/bungee/netty/PipelineUtils.java
+index 0a916c04..582eedd5 100644
+--- a/proxy/src/main/java/net/md_5/bungee/netty/PipelineUtils.java
++++ b/proxy/src/main/java/net/md_5/bungee/netty/PipelineUtils.java
+@@ -64,7 +64,10 @@ public class PipelineUtils
+         {
+             SocketAddress remoteAddress = ( ch.remoteAddress() == null ) ? ch.parent().localAddress() : ch.remoteAddress();
+ 
+-            if ( BungeeCord.getInstance().getConnectionThrottle() != null && BungeeCord.getInstance().getConnectionThrottle().throttle( remoteAddress ) )
++            // Every player behind a trusted proxy shares its address, so the per-address throttle
++            // would lock them all out. The guard judges them by their forwarded address instead.
++            if ( BungeeCord.getInstance().getConnectionThrottle() != null && !BungeeCord.getInstance().config.getTrustedProxies().isTrusted( remoteAddress )
++                    && BungeeCord.getInstance().getConnectionThrottle().throttle( remoteAddress ) )
+             {
+                 return false;
+             }
+-- 
+2.43.0
+
