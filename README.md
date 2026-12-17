@@ -21,6 +21,19 @@ directly. The list is empty by default, which means nothing is trusted.
   address. The anti-bot guard judges them by their forwarded address instead.
 - Only list proxies you trust: a trusted proxy can log in as any player.
 
+### Proxy Commands per Server
+
+A plugin can turn proxy commands off for players on one server with
+`ServerInfo.setDisabledCommands(...)`. A command that is off there is not run by the
+proxy but sent on to the server, so a game server can keep its own `/server` or
+`/start`. It is also left out of the proxy's entries in the client's command list and
+tab completion. Names are lowercase command names or aliases; the global
+`disabled_commands` in `config.yml` still applies on top.
+
+The list takes effect for the next command a player sends. The command list a client
+shows is sent when it joins a server, so it updates on the next join. Nothing is
+stored by MultiCord: the plugin sets the list whenever it builds the `ServerInfo`.
+
 ### Anti-Bot Guard (`antibot` section)
 
 A scored, decaying threat model — not a list of independent on/off checks.
