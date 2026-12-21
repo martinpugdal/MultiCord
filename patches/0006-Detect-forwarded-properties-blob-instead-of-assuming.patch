@@ -1,0 +1,57 @@
+From 10679c74bdb55ef1ef770beb0b4892fe15d8dd38 Mon Sep 17 00:00:00 2001
+From: MultiCord <dev@multicord.local>
+Date: Sun, 11 Oct 2026 17:30:08 +0200
+Subject: [PATCH 6/9] Detect forwarded properties blob instead of assuming one
+
+BungeeCord appends the profile-properties segment only when the player has a
+profile. An offline-mode proxy in front of us writes the three segment form
+host\0address\0uuid, which shifted every index by one and made the parser
+read the address as the uuid. The upstream proxy then refused the connection
+with "Server is online mode!".
+
+A JSON array always starts with an opening bracket and a UUID never does, so
+the segment is now identified by shape rather than by position.
+---
+ .../bungee/connection/InitialHandler.java     | 25 ++++++++++++++++---
+ 1 file changed, 22 insertions(+), 3 deletions(-)
+
+diff --git a/proxy/src/main/java/net/md_5/bungee/connection/InitialHandler.java b/proxy/src/main/java/net/md_5/bungee/connection/InitialHandler.java
+index 6552eab9..f5b41538 100644
+--- a/proxy/src/main/java/net/md_5/bungee/connection/InitialHandler.java
++++ b/proxy/src/main/java/net/md_5/bungee/connection/InitialHandler.java
+@@ -200,10 +200,29 @@ public class InitialHandler extends PacketHandler implements PendingConnection
+             return;
+         }
+ 
++        // BungeeCord writes "host\0address\0uuid" and appends "\0properties" only when the
++        // player actually has a profile. An offline-mode proxy in front of us produces the
++        // three segment form, so the presence of the properties blob has to be detected
++        // rather than assumed. A JSON array starts with '[', a UUID never does.
+         int lastIndex = split.length - 1;
+-        String address = split[lastIndex - 2];
+-        String rawUuid = split[lastIndex - 1];
+-        String properties = split[lastIndex];
++        String properties = "";
++        int uuidIndex = lastIndex;
++
++        if ( split[lastIndex].startsWith( "[" ) )
++        {
++            properties = split[lastIndex];
++            uuidIndex = lastIndex - 1;
++        }
++
++        // Need at least an address before the uuid. Index 0 is the empty string left by the
++        // leading \0, so a uuid below index 2 means there is no address to trust.
++        if ( uuidIndex < 2 )
++        {
++            return;
++        }
++
++        String address = split[uuidIndex - 1];
++        String rawUuid = split[uuidIndex];
+ 
+         UUID uuid;
+         try
+-- 
+2.43.0
+

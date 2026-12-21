@@ -1,0 +1,3 @@
+# Patches and shell scripts must have LF, otherwise git am / bash fails on Windows
+*.patch text eol=lf -whitespace
+*.sh text eol=lf

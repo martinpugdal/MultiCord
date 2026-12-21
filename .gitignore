@@ -1,0 +1,29 @@
+# BungeeCord is fetched and patched by scripts/build.sh.
+# work/ is disposable - it must never be committed.
+work/
+
+# Build output
+target/
+*.class
+
+# Test run artifacts
+test/.run/
+test/.chain/
+test/.guard/
+
+# Tools (downloaded by scripts/)
+tools/
+
+# Local BungeeCord clone (only relevant if you work directly in it)
+BungeeCord/
+
+# IDE
+.idea/
+*.iml
+.vscode/
+nb-configuration.xml
+nbproject/
+# Runtime artifacts
+proxy.log*
+/config.yml
+/multicord.yml

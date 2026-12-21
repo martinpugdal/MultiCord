@@ -1,0 +1,312 @@
+From 0576f4b6f6c703aa6337bfdc6e6d2b3faaa9246c Mon Sep 17 00:00:00 2001
+From: MultiCord <dev@multicord.local>
+Date: Sun, 11 Oct 2026 18:43:22 +0200
+Subject: [PATCH 2/9] Add a multicord.yml config module for MultiCord's own
+ settings
+
+Everything MultiCord adds over BungeeCord now has one home: multicord.yml, read
+by a new multicord/ module. The settings deliberately do not live in config.yml.
+
+config.yml is stock upstream. Anything a fork writes into it has to be re-merged
+by hand on every upgrade, and once an operator has edited that file they can no
+longer tell their own settings apart from the proxy's. A separate file gives the
+fork somewhere to put its settings and documentation without touching upstream's
+at all.
+
+The file is written once, from a bundled template, and never written again.
+SnakeYAML drops comments on write, so auto-adding a new option on upgrade would
+silently erase every explanation in the operator's file. Options a file predates
+are named in the startup log and fall back to code defaults instead, which is a
+far better failure mode than an undocumented rewrite.
+
+This patch adds the module and the chained_proxy section. The anti-bot guard
+gets its own section under the same file in a later patch.
+---
+ multicord/pom.xml                             |  40 +++++
+ .../multicord/MultiCordConfig.java            | 169 ++++++++++++++++++
+ multicord/src/main/resources/multicord.yml    |  35 ++++
+ pom.xml                                       |   1 +
+ 4 files changed, 245 insertions(+)
+ create mode 100644 multicord/pom.xml
+ create mode 100644 multicord/src/main/java/dk/martinpugdal/multicord/MultiCordConfig.java
+ create mode 100644 multicord/src/main/resources/multicord.yml
+
+diff --git a/multicord/pom.xml b/multicord/pom.xml
+new file mode 100644
+index 00000000..efa01dee
+--- /dev/null
++++ b/multicord/pom.xml
+@@ -0,0 +1,40 @@
++<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
++         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
++    <modelVersion>4.0.0</modelVersion>
++
++    <parent>
++        <groupId>net.md-5</groupId>
++        <artifactId>bungeecord-parent</artifactId>
++        <version>26.1-R0.1-SNAPSHOT</version>
++        <relativePath>../pom.xml</relativePath>
++    </parent>
++
++    <!-- Deliberately not net.md-5. The artifact is ours, and its coordinates are the first place
++         anyone looking at a MultiCord build can see that. -->
++    <groupId>dk.martinpugdal.multicord</groupId>
++    <artifactId>multicord</artifactId>
++    <version>26.1-R0.1-SNAPSHOT</version>
++    <packaging>jar</packaging>
++
++    <name>MultiCord</name>
++    <description>MultiCord additions to the BungeeCord proxy</description>
++
++    <dependencies>
++        <!-- Only for the YAML configuration API the guard reads multicord-antibot.yml with.
++             Everything else in this module is JDK-only on purpose, so it stays small enough to
++             audit and has no transitive dependencies of its own. -->
++        <dependency>
++            <groupId>net.md-5</groupId>
++            <artifactId>bungeecord-config</artifactId>
++            <version>26.1-R0.1-SNAPSHOT</version>
++            <scope>compile</scope>
++        </dependency>
++        <dependency>
++            <groupId>org.yaml</groupId>
++            <artifactId>snakeyaml</artifactId>
++            <version>2.7</version>
++            <scope>compile</scope>
++            <optional>true</optional>
++        </dependency>
++    </dependencies>
++</project>
+\ No newline at end of file
+diff --git a/multicord/src/main/java/dk/martinpugdal/multicord/MultiCordConfig.java b/multicord/src/main/java/dk/martinpugdal/multicord/MultiCordConfig.java
+new file mode 100644
+index 00000000..80aa7e9b
+--- /dev/null
++++ b/multicord/src/main/java/dk/martinpugdal/multicord/MultiCordConfig.java
+@@ -0,0 +1,169 @@
++package dk.martinpugdal.multicord;
++
++import java.io.File;
++import java.io.IOException;
++import java.io.InputStream;
++import java.nio.file.Files;
++import java.util.LinkedHashMap;
++import java.util.Map;
++import java.util.logging.Level;
++import java.util.logging.Logger;
++import net.md_5.bungee.config.Configuration;
++import net.md_5.bungee.config.ConfigurationProvider;
++import net.md_5.bungee.config.YamlConfiguration;
++
++/**
++ * Everything MultiCord adds on top of BungeeCord, read from one file.
++ * <p>
++ * MultiCord's settings are deliberately kept out of {@code config.yml}. That file is stock
++ * upstream, so anything a fork adds to it has to be re-merged by hand on every upgrade, and an
++ * operator who has edited it can no longer tell their own settings apart from the proxy's.
++ * {@code multicord.yml} is likewise never written to after it has been created, for the same
++ * reason: SnakeYAML drops comments on write, so auto-adding an option on upgrade would silently
++ * erase every explanation in the operator's file.
++ */
++public class MultiCordConfig
++{
++
++    public static final String FILE_NAME = "multicord.yml";
++
++    private static final ConfigurationProvider YAML = ConfigurationProvider.getProvider( YamlConfiguration.class );
++
++    private final boolean chainedProxySupport;
++    private final boolean chainedProxySupportDownstream;
++    private final int handshakeMaxLength;
++
++    private MultiCordConfig(Configuration config)
++    {
++        this.chainedProxySupport = config.getBoolean( "chained_proxy.support", false );
++        this.chainedProxySupportDownstream = config.getBoolean( "chained_proxy.support_downstream", false );
++
++        // Every chained proxy hop appends to the handshake host field, and Forge appends a mod
++        // list on top of that, so the vanilla 255 character limit truncates the handshake once this
++        // proxy is not the first hop. Default higher when chaining is on, but an explicit
++        // handshake_max_length always wins.
++        this.handshakeMaxLength = config.getInt( "chained_proxy.handshake_max_length",
++                chainedProxySupport ? 2048 : 255 );
++    }
++
++    /**
++     * Loads the config, writing the bundled template first if the file is not there yet.
++     *
++     * @param file where multicord.yml lives
++     * @param logger where to report problems
++     * @return the loaded config
++     */
++    public static MultiCordConfig load(File file, Logger logger)
++    {
++        Configuration config = new Configuration();
++
++        if ( file.isFile() )
++        {
++            try
++            {
++                config = YAML.load( file );
++            } catch ( IOException ex )
++            {
++                logger.log( Level.WARNING, "Could not read " + FILE_NAME + ", using defaults", ex );
++                config = new Configuration();
++            }
++        } else
++        {
++            // Write the template and read it straight back. Skipping the read would leave the
++            // config empty, which only agrees with the template for as long as the two agree.
++            writeTemplate( file, logger );
++            try
++            {
++                config = YAML.load( file );
++            } catch ( IOException ex )
++            {
++                logger.log( Level.WARNING, "Could not re-read " + FILE_NAME + ", using defaults", ex );
++            }
++        }
++
++        reportMissing( config, logger );
++        return new MultiCordConfig( config );
++    }
++
++    private static void writeTemplate(File file, Logger logger)
++    {
++        try ( InputStream in = MultiCordConfig.class.getResourceAsStream( "/" + FILE_NAME ) )
++        {
++            if ( in == null )
++            {
++                logger.warning( "Could not find bundled " + FILE_NAME + ", using code defaults only" );
++                return;
++            }
++
++            Files.copy( in, file.toPath() );
++            logger.info( "Wrote " + FILE_NAME + " with defaults and documentation" );
++        } catch ( IOException ex )
++        {
++            logger.log( Level.WARNING, "Could not write " + FILE_NAME, ex );
++        }
++    }
++
++    /**
++     * Names every option this version understands that the file does not carry.
++     * <p>
++     * Reported rather than written, because writing would destroy the comments that make the file
++     * usable. Falling back to a default silently would be the failure mode to avoid.
++     */
++    private static void reportMissing(Configuration config, Logger logger)
++    {
++        StringBuilder missing = new StringBuilder();
++        for ( String key : defaults().keySet() )
++        {
++            if ( config.contains( key ) )
++            {
++                continue;
++            }
++
++            if ( missing.length() > 0 )
++            {
++                missing.append( ", " );
++            }
++
++            missing.append( key );
++        }
++
++        if ( missing.length() > 0 )
++        {
++            logger.warning( FILE_NAME + " has no value for " + missing + "; using defaults."
++                    + " Copy them from a fresh " + FILE_NAME + " if you want to tune them." );
++        }
++    }
++
++    private static Map<String, Object> defaults()
++    {
++        Map<String, Object> defaults = new LinkedHashMap<>();
++        defaults.put( "chained_proxy.support", false );
++        defaults.put( "chained_proxy.support_downstream", false );
++        defaults.put( "chained_proxy.handshake_max_length", 255 );
++        return defaults;
++    }
++
++    /**
++     * @return true if an upstream proxy forwards player identity in the handshake
++     */
++    public boolean isChainedProxySupport()
++    {
++        return chainedProxySupport;
++    }
++
++    /**
++     * @return true if this proxy fronts another one that may replay a login packet
++     */
++    public boolean isChainedProxySupportDownstream()
++    {
++        return chainedProxySupportDownstream;
++    }
++
++    /**
++     * @return the character limit for the handshake host field
++     */
++    public int getHandshakeMaxLength()
++    {
++        return handshakeMaxLength;
++    }
++}
+\ No newline at end of file
+diff --git a/multicord/src/main/resources/multicord.yml b/multicord/src/main/resources/multicord.yml
+new file mode 100644
+index 00000000..4673d9cc
+--- /dev/null
++++ b/multicord/src/main/resources/multicord.yml
+@@ -0,0 +1,35 @@
++# MultiCord
++#
++# Everything MultiCord adds on top of BungeeCord lives here.
++#
++# Why a separate file instead of putting it in config.yml: config.yml
++# is unchanged upstream, so anything a fork writes into it has to be merged by
++# hand on every update - and an operator who has edited it can no longer
++# tell their own settings apart from the proxy's.
++#
++# This file is never written again after the first start. New settings in a
++# later version are therefore missing, and are mentioned in the log at startup
++# where they fall back to code defaults.
++
++chained_proxy:
++  # Is this proxy behind another BungeeCord/Velocity that forwards
++  # the player's identity in the handshake?
++  #
++  # BungeeCord does it automatically via ip_forward on the front proxy. Without
++  # this enabled, such a tail is interpreted as an ordinary FML/Forge token and
++  # ignored, and the player authenticates against the wrong proxy instead.
++  support: false
++
++  # Is THIS proxy in front of another one? Then the expected login packet may be
++  # received twice, because the front proxy forwards the player's own login.
++  # Note that the front proxy may ONLY have this enabled when it has
++  # chained_proxy.support enabled.
++  support_downstream: false
++
++  # Characters allowed in the handshake's host field.
++  #
++  # Every chained hop appends to the field, and Forge adds a mod list on top,
++  # so vanilla's 255 characters truncate the handshake when this proxy is not
++  # the first hop. The default is raised automatically when support is enabled;
++  # an explicit value always wins.
++  handshake_max_length: 255
+diff --git a/pom.xml b/pom.xml
+index ae1e2d55..7b2bc806 100644
+--- a/pom.xml
++++ b/pom.xml
+@@ -40,6 +40,7 @@
+         <module>log</module>
+         <module>maven-resolver</module>
+         <module>module</module>
++        <module>multicord</module>
+         <module>protocol</module>
+         <module>proxy</module>
+         <module>query</module>
+-- 
+2.43.0
+

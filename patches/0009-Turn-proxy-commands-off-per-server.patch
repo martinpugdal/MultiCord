@@ -1,0 +1,215 @@
+From d0a2589da9dfc431a9e16ae8d00d9eb92fec3593 Mon Sep 17 00:00:00 2001
+From: MultiCord <dev@multicord.local>
+Date: Thu, 17 Dec 2026 18:46:28 +0000
+Subject: [PATCH 9/9] Turn proxy commands off per server
+
+ServerInfo gets a set of proxy commands that are off for players on that
+server. Such a command is not run by the proxy but sent on to the server,
+so a game server can keep its own /server or /start, and it is left out
+of the proxy's entries in the client's command list and tab completion.
+
+The global disabled_commands still applies on top. A plugin sets the list
+with ServerInfo.setDisabledCommands; the command list a client shows is
+updated when it next joins the server.
+---
+ .../md_5/bungee/api/config/ServerInfo.java    | 26 +++++++++
+ .../md_5/bungee/api/plugin/PluginManager.java | 11 ++++
+ .../net/md_5/bungee/BungeeServerInfo.java     | 15 ++++++
+ .../bungee/connection/DownstreamBridge.java   |  7 ++-
+ .../bungee/ServerDisabledCommandsTest.java    | 53 +++++++++++++++++++
+ 5 files changed, 110 insertions(+), 2 deletions(-)
+ create mode 100644 proxy/src/test/java/net/md_5/bungee/ServerDisabledCommandsTest.java
+
+diff --git a/api/src/main/java/net/md_5/bungee/api/config/ServerInfo.java b/api/src/main/java/net/md_5/bungee/api/config/ServerInfo.java
+index b0fc000a..d397d354 100644
+--- a/api/src/main/java/net/md_5/bungee/api/config/ServerInfo.java
++++ b/api/src/main/java/net/md_5/bungee/api/config/ServerInfo.java
+@@ -3,6 +3,7 @@ package net.md_5.bungee.api.config;
+ import java.net.InetSocketAddress;
+ import java.net.SocketAddress;
+ import java.util.Collection;
++import java.util.Collections;
+ import net.md_5.bungee.api.Callback;
+ import net.md_5.bungee.api.CommandSender;
+ import net.md_5.bungee.api.ServerPing;
+@@ -115,4 +116,29 @@ public interface ServerInfo
+      * @param callback the callback to call when the count has been retrieved.
+      */
+     void ping(Callback<ServerPing> callback);
++
++    /**
++     * Proxy commands that are turned off for players on this server (MultiCord).
++     * Such a command is not run by the proxy but sent on to the server, and is
++     * left out of the proxy's commands in the player's command list. Applies on
++     * top of the global disabled_commands.
++     *
++     * @return lowercase command names or aliases, never null
++     */
++    default Collection<String> getDisabledCommands()
++    {
++        return Collections.emptySet();
++    }
++
++    /**
++     * Sets the proxy commands that are turned off for players on this server
++     * (MultiCord). Takes effect for the next command a player sends; the command
++     * list a client shows is updated when it next joins this server.
++     *
++     * @param commands command names or aliases, any case
++     */
++    default void setDisabledCommands(Collection<String> commands)
++    {
++        throw new UnsupportedOperationException( "Not supported by this ServerInfo" );
++    }
+ }
+diff --git a/api/src/main/java/net/md_5/bungee/api/plugin/PluginManager.java b/api/src/main/java/net/md_5/bungee/api/plugin/PluginManager.java
+index 2aaa1a52..2bd9f9d9 100644
+--- a/api/src/main/java/net/md_5/bungee/api/plugin/PluginManager.java
++++ b/api/src/main/java/net/md_5/bungee/api/plugin/PluginManager.java
+@@ -36,6 +36,7 @@ import net.md_5.bungee.api.ChatColor;
+ import net.md_5.bungee.api.CommandSender;
+ import net.md_5.bungee.api.ProxyServer;
+ import net.md_5.bungee.api.connection.ProxiedPlayer;
++import net.md_5.bungee.api.connection.Server;
+ import net.md_5.bungee.event.EventBus;
+ import net.md_5.bungee.event.EventHandler;
+ import org.yaml.snakeyaml.LoaderOptions;
+@@ -148,6 +149,16 @@ public final class PluginManager
+             return null;
+         }
+ 
++        // MultiCord: turned off on the server the player is on, so the server gets it
++        if ( sender instanceof ProxiedPlayer )
++        {
++            Server server = ( (ProxiedPlayer) sender ).getServer();
++            if ( server != null && server.getInfo().getDisabledCommands().contains( commandLower ) )
++            {
++                return null;
++            }
++        }
++
+         commandsLock.readLock().lock();
+         try
+         {
+diff --git a/proxy/src/main/java/net/md_5/bungee/BungeeServerInfo.java b/proxy/src/main/java/net/md_5/bungee/BungeeServerInfo.java
+index 7700f1d6..67b061aa 100644
+--- a/proxy/src/main/java/net/md_5/bungee/BungeeServerInfo.java
++++ b/proxy/src/main/java/net/md_5/bungee/BungeeServerInfo.java
+@@ -12,8 +12,10 @@ import java.util.Collection;
+ import java.util.Collections;
+ import java.util.HashSet;
+ import java.util.LinkedList;
++import java.util.Locale;
+ import java.util.Objects;
+ import java.util.Queue;
++import java.util.Set;
+ import lombok.Getter;
+ import lombok.RequiredArgsConstructor;
+ import lombok.Synchronized;
+@@ -52,6 +54,19 @@ public class BungeeServerInfo implements ServerInfo
+     private final boolean restricted;
+     @Getter
+     private final Queue<DefinedPacket> packetQueue = new LinkedList<>();
++    @Getter
++    private volatile Set<String> disabledCommands = Collections.emptySet();
++
++    @Override
++    public void setDisabledCommands(Collection<String> commands)
++    {
++        Set<String> lower = new HashSet<>();
++        for ( String command : commands )
++        {
++            lower.add( command.toLowerCase( Locale.ROOT ) );
++        }
++        disabledCommands = Collections.unmodifiableSet( lower );
++    }
+ 
+     @Synchronized("players")
+     public void addPlayer(ProxiedPlayer player)
+diff --git a/proxy/src/main/java/net/md_5/bungee/connection/DownstreamBridge.java b/proxy/src/main/java/net/md_5/bungee/connection/DownstreamBridge.java
+index 18614ac0..2e6c9033 100644
+--- a/proxy/src/main/java/net/md_5/bungee/connection/DownstreamBridge.java
++++ b/proxy/src/main/java/net/md_5/bungee/connection/DownstreamBridge.java
+@@ -708,7 +708,8 @@ public class DownstreamBridge extends PacketHandler
+                         .filter( (entry) ->
+                         {
+                             String lowerCase = entry.getKey().toLowerCase( Locale.ROOT );
+-                            return lowerCase.startsWith( commandName ) && entry.getValue().hasPermission( con ) && !bungee.getDisabledCommands().contains( lowerCase );
++                            return lowerCase.startsWith( commandName ) && entry.getValue().hasPermission( con ) && !bungee.getDisabledCommands().contains( lowerCase )
++                                    && !server.getInfo().getDisabledCommands().contains( lowerCase );
+                         } )
+                         .map( (stringCommandEntry) -> '/' + stringCommandEntry.getKey() )
+                         .collect( Collectors.toList() ) );
+@@ -777,7 +778,9 @@ public class DownstreamBridge extends PacketHandler
+ 
+         for ( Map.Entry<String, Command> command : bungee.getPluginManager().getCommands() )
+         {
+-            if ( !bungee.getDisabledCommands().contains( command.getKey() ) && command.getValue().hasPermission( con ) )
++            if ( !bungee.getDisabledCommands().contains( command.getKey() )
++                    && !server.getInfo().getDisabledCommands().contains( command.getKey().toLowerCase( Locale.ROOT ) )
++                    && command.getValue().hasPermission( con ) )
+             {
+                 boolean insertDummy = true;
+ 
+diff --git a/proxy/src/test/java/net/md_5/bungee/ServerDisabledCommandsTest.java b/proxy/src/test/java/net/md_5/bungee/ServerDisabledCommandsTest.java
+new file mode 100644
+index 00000000..d0e5f3cf
+--- /dev/null
++++ b/proxy/src/test/java/net/md_5/bungee/ServerDisabledCommandsTest.java
+@@ -0,0 +1,53 @@
++package net.md_5.bungee;
++
++import static org.junit.jupiter.api.Assertions.*;
++import java.net.InetSocketAddress;
++import java.util.Arrays;
++import java.util.Collections;
++import net.md_5.bungee.api.config.ServerInfo;
++import org.junit.jupiter.api.Test;
++
++public class ServerDisabledCommandsTest
++{
++
++    private static ServerInfo server()
++    {
++        return new BungeeServerInfo( "survival", new InetSocketAddress( "127.0.0.1", 25565 ), "", false );
++    }
++
++    @Test
++    public void testNoneByDefault()
++    {
++        assertTrue( server().getDisabledCommands().isEmpty() );
++    }
++
++    @Test
++    public void testStoredLowercase()
++    {
++        ServerInfo info = server();
++        info.setDisabledCommands( Arrays.asList( "Server", "START" ) );
++
++        assertTrue( info.getDisabledCommands().contains( "server" ) );
++        assertTrue( info.getDisabledCommands().contains( "start" ) );
++        assertFalse( info.getDisabledCommands().contains( "Server" ) );
++    }
++
++    @Test
++    public void testReplacedNotMerged()
++    {
++        ServerInfo info = server();
++        info.setDisabledCommands( Arrays.asList( "server" ) );
++        info.setDisabledCommands( Collections.singletonList( "start" ) );
++
++        assertEquals( Collections.singleton( "start" ), info.getDisabledCommands() );
++    }
++
++    @Test
++    public void testReadOnly()
++    {
++        ServerInfo info = server();
++        info.setDisabledCommands( Arrays.asList( "server" ) );
++
++        assertThrows( UnsupportedOperationException.class, () -> info.getDisabledCommands().add( "start" ) );
++    }
++}
+-- 
+2.43.0
+

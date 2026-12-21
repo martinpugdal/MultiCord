@@ -1,0 +1,7 @@
+jdk:
+  - openjdk21
+# JitPack's build images ship different Maven versions - pin one that
+# satisfies BungeeCord's enforcer (>= 3.7) instead of trusting the image.
+install:
+  - sdk install maven 3.9.11 || true
+  - sdk use maven 3.9.11 && bash scripts/build.sh
