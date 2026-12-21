@@ -132,7 +132,7 @@ directly from git tags - no credentials:
 
 ```xml
 <dependency>
-    <groupId>com.github.martinpugdal.MultiCord</groupId>
+    <groupId>com.github.mchub-dk.MultiCord</groupId>
     <artifactId>bungeecord-api</artifactId>
     <version>1.0.0</version> <!-- tag, commit hash or master-SNAPSHOT -->
     <scope>provided</scope>
@@ -140,7 +140,7 @@ directly from git tags - no credentials:
 ```
 
 The first request for a version triggers the build on JitPack; track it at
-`https://jitpack.io/#martinpugdal/MultiCord`. `jitpack.yml` runs `scripts/build.sh`,
+`https://jitpack.io/#mchub-dk/MultiCord`. `jitpack.yml` runs `scripts/build.sh`,
 and the root `pom.xml` exists only so JitPack can find the artifacts in `~/.m2`.
 
 ### Releases
