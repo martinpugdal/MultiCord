@@ -34,6 +34,12 @@ The list takes effect for the next command a player sends. The command list a cl
 shows is sent when it joins a server, so it updates on the next join. Nothing is
 stored by MultiCord: the plugin sets the list whenever it builds the `ServerInfo`.
 
+A command can also leave players who may not use it to the server: override
+`Command.isForwardedWithoutPermission()` to return `true`. When `hasPermission` says no,
+the server then gets the command instead of the player being told they have no
+permission. The server sees the whole line, so do not use it for a command whose
+arguments are private.
+
 ### Anti-Bot Guard (`antibot` section)
 
 A scored, decaying threat model — not a list of independent on/off checks.

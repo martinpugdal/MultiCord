@@ -1,0 +1,177 @@
+From dbe6d8fbe3bca2953d1ec7d898333ae6b186245c Mon Sep 17 00:00:00 2001
+From: MultiCord <dev@multicord.local>
+Date: Thu, 24 Dec 2026 22:46:17 +0000
+Subject: [PATCH] Forward a command to the server without permission
+
+A command can say, with Command.isForwardedWithoutPermission, that a
+player who may not use it has it sent on to the server they are on, so
+the server can have its own command of the same name. Tab completion
+goes the same way.
+
+Off by default: the player is told they have no permission, as before.
+---
+ .../net/md_5/bungee/api/plugin/Command.java   |  13 ++
+ .../md_5/bungee/api/plugin/PluginManager.java |   6 +
+ .../net/md_5/bungee/ForwardedCommandTest.java | 111 ++++++++++++++++++
+ 3 files changed, 130 insertions(+)
+ create mode 100644 proxy/src/test/java/net/md_5/bungee/ForwardedCommandTest.java
+
+diff --git a/api/src/main/java/net/md_5/bungee/api/plugin/Command.java b/api/src/main/java/net/md_5/bungee/api/plugin/Command.java
+index b4566327..9c1825a8 100644
+--- a/api/src/main/java/net/md_5/bungee/api/plugin/Command.java
++++ b/api/src/main/java/net/md_5/bungee/api/plugin/Command.java
+@@ -66,4 +66,17 @@ public abstract class Command
+     {
+         return permission == null || permission.isEmpty() || sender.hasPermission( permission );
+     }
++
++    /**
++     * Whether the command is sent on to the server when a player who may not
++     * use it runs it (MultiCord), so a server can have its own command of the
++     * same name for them. By default the player is told they have no
++     * permission, and the server never sees it.
++     *
++     * @return whether the server gets it from players without permission
++     */
++    public boolean isForwardedWithoutPermission()
++    {
++        return false;
++    }
+ }
+diff --git a/api/src/main/java/net/md_5/bungee/api/plugin/PluginManager.java b/api/src/main/java/net/md_5/bungee/api/plugin/PluginManager.java
+index 2bd9f9d9..f9e66c8b 100644
+--- a/api/src/main/java/net/md_5/bungee/api/plugin/PluginManager.java
++++ b/api/src/main/java/net/md_5/bungee/api/plugin/PluginManager.java
+@@ -215,6 +215,12 @@ public final class PluginManager
+ 
+         if ( !command.hasPermission( sender ) )
+         {
++            // MultiCord: the server gets it, so its own command of that name runs
++            if ( sender instanceof ProxiedPlayer && command.isForwardedWithoutPermission() )
++            {
++                return false;
++            }
++
+             if ( tabResults == null )
+             {
+                 sender.sendMessage( ( command.getPermissionMessage() == null ) ? proxy.getTranslation( "no_permission" ) : command.getPermissionMessage() );
+diff --git a/proxy/src/test/java/net/md_5/bungee/ForwardedCommandTest.java b/proxy/src/test/java/net/md_5/bungee/ForwardedCommandTest.java
+new file mode 100644
+index 00000000..3e4d84a2
+--- /dev/null
++++ b/proxy/src/test/java/net/md_5/bungee/ForwardedCommandTest.java
+@@ -0,0 +1,111 @@
++package net.md_5.bungee;
++
++import static org.junit.jupiter.api.Assertions.*;
++import java.io.PrintStream;
++import java.lang.reflect.Proxy;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.Collection;
++import java.util.Collections;
++import java.util.List;
++import net.md_5.bungee.api.CommandSender;
++import net.md_5.bungee.api.connection.ProxiedPlayer;
++import net.md_5.bungee.api.plugin.Command;
++import net.md_5.bungee.api.plugin.PluginManager;
++import org.junit.jupiter.api.AfterAll;
++import org.junit.jupiter.api.BeforeAll;
++import org.junit.jupiter.api.Test;
++
++public class ForwardedCommandTest
++{
++
++    private static final PrintStream OUT = System.out;
++    private static final PrintStream ERR = System.err;
++    private static PluginManager manager;
++
++    private final List<String> calls = new ArrayList<>();
++
++    @BeforeAll
++    public static void startProxy() throws Exception
++    {
++        manager = new BungeeCord()
++        {
++            // The config is only read when the proxy starts
++            @Override
++            public Collection<String> getDisabledCommands()
++            {
++                return Collections.emptySet();
++            }
++        }.getPluginManager();
++    }
++
++    @AfterAll
++    public static void restoreOutput()
++    {
++        // BungeeCord sends both to its logger
++        System.setOut( OUT );
++        System.setErr( ERR );
++    }
++
++    private boolean dispatch(boolean allowed, boolean forwarded, List<String> tabResults)
++    {
++        manager.registerCommand( null, new Command( "pt" )
++        {
++            @Override
++            public void execute(CommandSender sender, String[] args)
++            {
++                calls.add( "execute" );
++            }
++
++            @Override
++            public boolean hasPermission(CommandSender sender)
++            {
++                return allowed;
++            }
++
++            @Override
++            public boolean isForwardedWithoutPermission()
++            {
++                return forwarded;
++            }
++        } );
++        ProxiedPlayer player = (ProxiedPlayer) Proxy.newProxyInstance( getClass().getClassLoader(), new Class<?>[]
++        {
++            ProxiedPlayer.class
++        }, (proxy, method, args) ->
++        {
++            calls.add( method.getName() );
++            return null;
++        } );
++        boolean handled = manager.dispatchCommand( player, "pt kick Bob", tabResults );
++        calls.remove( "getServer" );
++        return handled;
++    }
++
++    @Test
++    public void testServerGetsItWithoutPermission()
++    {
++        assertFalse( dispatch( false, true, null ) );
++        assertTrue( calls.isEmpty() );
++    }
++
++    @Test
++    public void testServerGetsTabCompletionWithoutPermission()
++    {
++        assertFalse( dispatch( false, true, new ArrayList<>() ) );
++    }
++
++    @Test
++    public void testProxyRunsItWithPermission()
++    {
++        assertTrue( dispatch( true, true, null ) );
++        assertEquals( Arrays.asList( "execute" ), calls );
++    }
++
++    @Test
++    public void testRefusedByDefault()
++    {
++        assertTrue( dispatch( false, false, null ) );
++        assertEquals( Arrays.asList( "sendMessage" ), calls );
++    }
++}
+-- 
+2.43.0
+
