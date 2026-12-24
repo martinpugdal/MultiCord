@@ -34,6 +34,17 @@ The list takes effect for the next command a player sends. The command list a cl
 shows is sent when it joins a server, so it updates on the next join. Nothing is
 stored by MultiCord: the plugin sets the list whenever it builds the `ServerInfo`.
 
+### Commands Without Permission
+
+When a player runs a proxy command they have no permission for, it is sent on to the
+server they are on, as if the proxy did not have it. The server runs its own command of
+that name, or answers that it does not know it. Tab completion goes the same way. Set
+`commands.forward_without_permission: false` in `multicord.yml` to have the proxy tell the
+player they have no permission instead, as BungeeCord does.
+
+The server sees the whole line. A plugin keeps a command with private arguments on the
+proxy by returning `false` from `Command.isForwardedWithoutPermission()`.
+
 ### Anti-Bot Guard (`antibot` section)
 
 A scored, decaying threat model — not a list of independent on/off checks.
@@ -58,6 +69,9 @@ chained_proxy:
   trusted_proxies: []               # IPs, CIDR or hostnames of the proxies in front of us
   support_downstream: false         # Are we in front of another proxy?
   handshake_max_length: 255         # Auto-raised to 2048 when support=true and trusted_proxies is set
+
+commands:
+  forward_without_permission: true  # The server gets commands a player may not use on the proxy
 
 antibot:
   enabled: false                    # Master switch

@@ -1,0 +1,324 @@
+From 967e689f9397f2f2cfaa13d420dfe42c8cf4470e Mon Sep 17 00:00:00 2001
+From: MultiCord <dev@multicord.local>
+Date: Thu, 24 Dec 2026 22:46:17 +0000
+Subject: [PATCH] Forward a command to the server without permission
+
+commands.forward_without_permission in multicord.yml, on by default:
+when a player runs a proxy command they may not use, it is sent on to
+the server they are on, so the server can have its own command of the
+same name. Tab completion goes the same way. Off, the player is told
+they have no permission, as in BungeeCord.
+
+A command whose arguments a server must not see stays on the proxy by
+returning false from Command.isForwardedWithoutPermission.
+---
+ .../java/net/md_5/bungee/api/ProxyConfig.java |   9 ++
+ .../net/md_5/bungee/api/plugin/Command.java   |  16 ++
+ .../md_5/bungee/api/plugin/PluginManager.java |   6 +
+ .../multicord/MultiCordConfig.java            |  12 ++
+ multicord/src/main/resources/multicord.yml    |  13 ++
+ .../net/md_5/bungee/conf/Configuration.java   |   2 +
+ .../net/md_5/bungee/ForwardedCommandTest.java | 141 ++++++++++++++++++
+ 7 files changed, 199 insertions(+)
+ create mode 100644 proxy/src/test/java/net/md_5/bungee/ForwardedCommandTest.java
+
+diff --git a/api/src/main/java/net/md_5/bungee/api/ProxyConfig.java b/api/src/main/java/net/md_5/bungee/api/ProxyConfig.java
+index aad34730..20f9bd7b 100644
+--- a/api/src/main/java/net/md_5/bungee/api/ProxyConfig.java
++++ b/api/src/main/java/net/md_5/bungee/api/ProxyConfig.java
+@@ -135,6 +135,15 @@ public interface ProxyConfig
+      */
+     boolean isChainedProxySupportDownstream();
+ 
++    /**
++     * Whether a proxy command is sent on to the server when a player who may not use it runs it.
++     * A command can refuse with
++     * {@link net.md_5.bungee.api.plugin.Command#isForwardedWithoutPermission()}.
++     *
++     * @return whether commands are forwarded without permission
++     */
++    boolean isForwardWithoutPermission();
++
+     /**
+      * The favicon used for the server ping list.
+      *
+diff --git a/api/src/main/java/net/md_5/bungee/api/plugin/Command.java b/api/src/main/java/net/md_5/bungee/api/plugin/Command.java
+index b4566327..5f2a835b 100644
+--- a/api/src/main/java/net/md_5/bungee/api/plugin/Command.java
++++ b/api/src/main/java/net/md_5/bungee/api/plugin/Command.java
+@@ -66,4 +66,20 @@ public abstract class Command
+     {
+         return permission == null || permission.isEmpty() || sender.hasPermission( permission );
+     }
++
++    /**
++     * Whether the command may be sent on to the server when a player who may
++     * not use it runs it (MultiCord), so a server can have its own command of
++     * the same name for them. Only applies while
++     * {@code commands.forward_without_permission} is on in multicord.yml.
++     * <p>
++     * The server then sees the whole line. Return false for a command whose
++     * arguments are private: the player is told they have no permission.
++     *
++     * @return whether the server may get it from players without permission
++     */
++    public boolean isForwardedWithoutPermission()
++    {
++        return true;
++    }
+ }
+diff --git a/api/src/main/java/net/md_5/bungee/api/plugin/PluginManager.java b/api/src/main/java/net/md_5/bungee/api/plugin/PluginManager.java
+index 2bd9f9d9..fc8cd787 100644
+--- a/api/src/main/java/net/md_5/bungee/api/plugin/PluginManager.java
++++ b/api/src/main/java/net/md_5/bungee/api/plugin/PluginManager.java
+@@ -215,6 +215,12 @@ public final class PluginManager
+ 
+         if ( !command.hasPermission( sender ) )
+         {
++            // MultiCord: the server gets it, so its own command of that name runs
++            if ( sender instanceof ProxiedPlayer && proxy.getConfig().isForwardWithoutPermission() && command.isForwardedWithoutPermission() )
++            {
++                return false;
++            }
++
+             if ( tabResults == null )
+             {
+                 sender.sendMessage( ( command.getPermissionMessage() == null ) ? proxy.getTranslation( "no_permission" ) : command.getPermissionMessage() );
+diff --git a/multicord/src/main/java/dk/martinpugdal/multicord/MultiCordConfig.java b/multicord/src/main/java/dk/martinpugdal/multicord/MultiCordConfig.java
+index 05a5d6f0..d0751e0b 100644
+--- a/multicord/src/main/java/dk/martinpugdal/multicord/MultiCordConfig.java
++++ b/multicord/src/main/java/dk/martinpugdal/multicord/MultiCordConfig.java
+@@ -36,6 +36,7 @@ public class MultiCordConfig
+     private final boolean chainedProxySupportDownstream;
+     private final List<String> trustedProxies;
+     private final int handshakeMaxLength;
++    private final boolean forwardWithoutPermission;
+ 
+     private final GuardConfig antiBot;
+ 
+@@ -52,6 +53,8 @@ public class MultiCordConfig
+         this.handshakeMaxLength = config.getInt( "chained_proxy.handshake_max_length",
+                 ( chainedProxySupport && !trustedProxies.isEmpty() ) ? 2048 : 255 );
+ 
++        this.forwardWithoutPermission = config.getBoolean( "commands.forward_without_permission", true );
++
+         this.antiBot = new GuardConfig( config );
+     }
+ 
+@@ -153,6 +156,7 @@ public class MultiCordConfig
+         defaults.put( "chained_proxy.support_downstream", false );
+         defaults.put( "chained_proxy.trusted_proxies", new ArrayList<String>() );
+         defaults.put( "chained_proxy.handshake_max_length", 255 );
++        defaults.put( "commands.forward_without_permission", true );
+         defaults.put( "antibot.enabled", false );
+         defaults.put( "antibot.verdict.refuse_at", 25.0D );
+         defaults.put( "antibot.verdict.ban_at", 50.0D );
+@@ -203,6 +207,14 @@ public class MultiCordConfig
+         return handshakeMaxLength;
+     }
+ 
++    /**
++     * @return true if the server gets a proxy command from players who may not use it
++     */
++    public boolean isForwardWithoutPermission()
++    {
++        return forwardWithoutPermission;
++    }
++
+     /**
+      * @return the antibot section of multicord.yml
+      */
+diff --git a/multicord/src/main/resources/multicord.yml b/multicord/src/main/resources/multicord.yml
+index 1e2f7023..2d37f822 100644
+--- a/multicord/src/main/resources/multicord.yml
++++ b/multicord/src/main/resources/multicord.yml
+@@ -47,6 +47,19 @@ chained_proxy:
+   # on and trusted_proxies is not empty; an explicit value always wins.
+   handshake_max_length: 255
+ 
++commands:
++  # What happens when a player runs a proxy command they have no permission for?
++  #
++  # true:  it is sent on to the server they are on, as if the proxy did not have
++  #        it. The server runs its own command of that name, or answers that it
++  #        does not know it.
++  # false: the proxy tells the player they have no permission, as BungeeCord does,
++  #        and a server's own command of the same name cannot be used.
++  #
++  # A plugin can keep a command on the proxy even when this is on, for example
++  # one whose arguments a server must not see.
++  forward_without_permission: true
++
+ antibot:
+   # Master switch. Off leaves connections untouched by the anti-bot layer.
+   enabled: false
+diff --git a/proxy/src/main/java/net/md_5/bungee/conf/Configuration.java b/proxy/src/main/java/net/md_5/bungee/conf/Configuration.java
+index 92929306..5befeabc 100644
+--- a/proxy/src/main/java/net/md_5/bungee/conf/Configuration.java
++++ b/proxy/src/main/java/net/md_5/bungee/conf/Configuration.java
+@@ -80,6 +80,7 @@ public class Configuration implements ProxyConfig
+      */
+     private TrustedProxies trustedProxies = new TrustedProxies( null, null );
+     private int handshakeMaxLength = 255;
++    private boolean forwardWithoutPermission = true;
+ 
+     public void load()
+     {
+@@ -130,6 +131,7 @@ public class Configuration implements ProxyConfig
+         oldTrustedProxies.close();
+         handshakeMaxLength = multiCord.getHandshakeMaxLength();
+         Handshake.setMaxHostLength( handshakeMaxLength );
++        forwardWithoutPermission = multiCord.isForwardWithoutPermission();
+ 
+         disabledCommands = new CaseInsensitiveSet( (Collection<String>) adapter.getList( "disabled_commands", Arrays.asList( "disabledcommandhere" ) ) );
+ 
+diff --git a/proxy/src/test/java/net/md_5/bungee/ForwardedCommandTest.java b/proxy/src/test/java/net/md_5/bungee/ForwardedCommandTest.java
+new file mode 100644
+index 00000000..488e071c
+--- /dev/null
++++ b/proxy/src/test/java/net/md_5/bungee/ForwardedCommandTest.java
+@@ -0,0 +1,141 @@
++package net.md_5.bungee;
++
++import static org.junit.jupiter.api.Assertions.*;
++import java.io.PrintStream;
++import java.lang.reflect.Proxy;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.Collection;
++import java.util.Collections;
++import java.util.List;
++import net.md_5.bungee.api.CommandSender;
++import net.md_5.bungee.api.connection.ProxiedPlayer;
++import net.md_5.bungee.api.plugin.Command;
++import net.md_5.bungee.api.plugin.PluginManager;
++import net.md_5.bungee.conf.Configuration;
++import org.junit.jupiter.api.AfterAll;
++import org.junit.jupiter.api.BeforeAll;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++
++public class ForwardedCommandTest
++{
++
++    private static final PrintStream OUT = System.out;
++    private static final PrintStream ERR = System.err;
++    private static PluginManager manager;
++    private static boolean setting;
++
++    private final List<String> calls = new ArrayList<>();
++
++    @BeforeAll
++    public static void startProxy() throws Exception
++    {
++        manager = new BungeeCord()
++        {
++            // The config is only read when the proxy starts
++            @Override
++            public Collection<String> getDisabledCommands()
++            {
++                return Collections.emptySet();
++            }
++
++            @Override
++            public Configuration getConfig()
++            {
++                return new Configuration()
++                {
++                    @Override
++                    public boolean isForwardWithoutPermission()
++                    {
++                        return setting;
++                    }
++                };
++            }
++        }.getPluginManager();
++    }
++
++    @BeforeEach
++    public void turnOn()
++    {
++        setting = true;
++    }
++
++    @AfterAll
++    public static void restoreOutput()
++    {
++        // BungeeCord sends both to its logger
++        System.setOut( OUT );
++        System.setErr( ERR );
++    }
++
++    private boolean dispatch(boolean allowed, boolean forwarded, List<String> tabResults)
++    {
++        manager.registerCommand( null, new Command( "pt" )
++        {
++            @Override
++            public void execute(CommandSender sender, String[] args)
++            {
++                calls.add( "execute" );
++            }
++
++            @Override
++            public boolean hasPermission(CommandSender sender)
++            {
++                return allowed;
++            }
++
++            @Override
++            public boolean isForwardedWithoutPermission()
++            {
++                return forwarded;
++            }
++        } );
++        ProxiedPlayer player = (ProxiedPlayer) Proxy.newProxyInstance( getClass().getClassLoader(), new Class<?>[]
++        {
++            ProxiedPlayer.class
++        }, (proxy, method, args) ->
++        {
++            calls.add( method.getName() );
++            return null;
++        } );
++        boolean handled = manager.dispatchCommand( player, "pt kick Bob", tabResults );
++        calls.remove( "getServer" );
++        return handled;
++    }
++
++    @Test
++    public void testServerGetsItWithoutPermission()
++    {
++        assertFalse( dispatch( false, true, null ) );
++        assertTrue( calls.isEmpty() );
++    }
++
++    @Test
++    public void testServerGetsTabCompletionWithoutPermission()
++    {
++        assertFalse( dispatch( false, true, new ArrayList<>() ) );
++    }
++
++    @Test
++    public void testProxyRunsItWithPermission()
++    {
++        assertTrue( dispatch( true, true, null ) );
++        assertEquals( Arrays.asList( "execute" ), calls );
++    }
++
++    @Test
++    public void testACommandCanStayOnTheProxy()
++    {
++        assertTrue( dispatch( false, false, null ) );
++        assertEquals( Arrays.asList( "sendMessage" ), calls );
++    }
++
++    @Test
++    public void testRefusedWhenTurnedOff()
++    {
++        setting = false;
++        assertTrue( dispatch( false, true, null ) );
++        assertEquals( Arrays.asList( "sendMessage" ), calls );
++    }
++}
+-- 
+2.43.0
+
